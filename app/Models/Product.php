@@ -1,0 +1,164 @@
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Support\Str;
+
+class Product extends Model
+{
+    use HasFactory, SoftDeletes;
+
+    protected $fillable = [
+        'name',
+        'slug',
+        'short_description',
+        'description',
+        'series_id',
+        'category_id',
+        'price',
+        'compare_price',
+        'sku',
+        'weight_kg',
+        'height_cm',
+        'material',
+        'stock_qty',
+        'low_stock_threshold',
+        'is_active',
+        'is_featured',
+        'is_new_arrival',
+        'sort_order',
+        'view_count',
+        'meta_title',
+        'meta_description',
+    ];
+
+    protected function casts(): array
+    {
+        return [
+            'price' => 'decimal:2',
+            'compare_price' => 'decimal:2',
+            'weight_kg' => 'decimal:3',
+            'height_cm' => 'decimal:1',
+            'is_active' => 'boolean',
+            'is_featured' => 'boolean',
+            'is_new_arrival' => 'boolean',
+            'stock_qty' => 'integer',
+            'low_stock_threshold' => 'integer',
+            'sort_order' => 'integer',
+            'view_count' => 'integer',
+        ];
+    }
+
+    protected static function booted(): void
+    {
+        static::creating(function (Product $product) {
+            if (empty($product->slug)) {
+                $product->slug = Str::slug($product->name);
+            }
+        });
+    }
+
+    public function series(): BelongsTo
+    {
+        return $this->belongsTo(Series::class);
+    }
+
+    public function category(): BelongsTo
+    {
+        return $this->belongsTo(Category::class);
+    }
+
+    public function images(): HasMany
+    {
+        return $this->hasMany(ProductImage::class)->orderBy('sort_order');
+    }
+
+    public function primaryImage(): HasOne
+    {
+        return $this->hasOne(ProductImage::class)->where('is_primary', true);
+    }
+
+    public function tags(): BelongsToMany
+    {
+        return $this->belongsToMany(ProductTag::class, 'product_tag', 'product_id', 'product_tag_id');
+    }
+
+    public function reviews(): HasMany
+    {
+        return $this->hasMany(Review::class)->where('is_approved', true);
+    }
+
+    public function orderItems(): HasMany
+    {
+        return $this->hasMany(OrderItem::class);
+    }
+
+    // Scopes
+    public function scopeActive(Builder $query): Builder
+    {
+        return $query->where('is_active', true);
+    }
+
+    public function scopeFeatured(Builder $query): Builder
+    {
+        return $query->where('is_featured', true);
+    }
+
+    public function scopeInStock(Builder $query): Builder
+    {
+        return $query->where('stock_qty', '>', 0);
+    }
+
+    public function scopeOnSale(Builder $query): Builder
+    {
+        return $query->whereNotNull('compare_price')->whereColumn('compare_price', '>', 'price');
+    }
+
+    public function scopeForSeries(Builder $query, string $slug): Builder
+    {
+        return $query->whereHas('series', fn ($q) => $q->where('slug', $slug));
+    }
+
+    // Accessors
+    public function getIsOnSaleAttribute(): bool
+    {
+        return !is_null($this->compare_price) && $this->compare_price > $this->price;
+    }
+
+    public function getDiscountPercentAttribute(): int
+    {
+        if (!$this->is_on_sale || !$this->compare_price) {
+            return 0;
+        }
+        return (int) round((($this->compare_price - $this->price) / $this->compare_price) * 100);
+    }
+
+    public function getAverageRatingAttribute(): float
+    {
+        return (float) ($this->reviews()->avg('rating') ?? 5.0);
+    }
+
+    public function getPrimaryImageUrlAttribute(): string
+    {
+        $img = $this->primaryImage ?? $this->images()->first();
+        return $img ? $img->url : 'https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?w=600&auto=format&fit=crop&q=80';
+    }
+
+    public function getIsLowStockAttribute(): bool
+    {
+        return $this->stock_qty <= $this->low_stock_threshold && $this->stock_qty > 0;
+    }
+
+    public function getIsOutOfStockAttribute(): bool
+    {
+        return $this->stock_qty <= 0;
+    }
+}
