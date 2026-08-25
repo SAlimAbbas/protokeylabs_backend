@@ -27,14 +27,14 @@ class StorefrontApiController extends Controller
 
     public function home(): JsonResponse
     {
-        $featuredProducts = Product::with(['series', 'primaryImage', 'images'])
+        $featuredProducts = Product::with(['series', 'primaryImage', 'images', 'variations'])
             ->active()
             ->featured()
             ->orderBy('sort_order')
             ->take(8)
             ->get();
 
-        $heroProduct = $featuredProducts->first() ?? Product::with(['series', 'primaryImage', 'images'])->active()->first();
+        $heroProduct = $featuredProducts->first() ?? Product::with(['series', 'primaryImage', 'images', 'variations'])->active()->first();
 
         $seriesList = Series::withCount(['products' => fn ($q) => $q->active()])
             ->where('is_active', true)
@@ -55,7 +55,7 @@ class StorefrontApiController extends Controller
 
     public function products(Request $request): JsonResponse
     {
-        $query = Product::with(['series', 'primaryImage', 'images', 'tags'])->active();
+        $query = Product::with(['series', 'primaryImage', 'images', 'tags', 'variations'])->active();
 
         // Search query
         if ($request->filled('q')) {
@@ -120,14 +120,14 @@ class StorefrontApiController extends Controller
 
     public function product(string $slug): JsonResponse
     {
-        $product = Product::with(['series', 'category', 'images', 'tags', 'reviews.user'])
+        $product = Product::with(['series', 'category', 'images', 'tags', 'reviews.user', 'variations'])
             ->where('slug', $slug)
             ->active()
             ->firstOrFail();
 
         $product->increment('view_count');
 
-        $relatedProducts = Product::with(['series', 'primaryImage', 'images'])
+        $relatedProducts = Product::with(['series', 'primaryImage', 'images', 'variations'])
             ->active()
             ->where('id', '!=', $product->id)
             ->where(function ($q) use ($product) {

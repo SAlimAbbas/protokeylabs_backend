@@ -25,7 +25,10 @@ use Illuminate\Support\Str;
 
 class AdminApiController extends Controller
 {
-    public function __construct(protected SettingService $settingService) {}
+    public function __construct(
+        protected SettingService $settingService,
+        protected \App\Services\CloudinaryService $cloudinaryService
+    ) {}
 
     public function login(Request $request): JsonResponse
     {
@@ -123,13 +126,32 @@ class AdminApiController extends Controller
         ]);
     }
 
+    // Cloudinary Media Upload (Image & Video)
+    public function uploadMedia(Request $request): JsonResponse
+    {
+        $admin = $this->resolveAdmin($request);
+        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
+
+        $request->validate([
+            'file' => 'required|file|mimes:jpeg,png,jpg,gif,webp,mp4,webm,mov,ogg|max:102400', // 100MB max
+            'folder' => 'nullable|string',
+        ]);
+
+        $file = $request->file('file');
+        $folder = $request->input('folder', 'protokeylabs/products');
+
+        $result = $this->cloudinaryService->uploadMedia($file, $folder);
+
+        return response()->json($result);
+    }
+
     // Products CRUD
     public function getProducts(Request $request): JsonResponse
     {
         $admin = $this->resolveAdmin($request);
         if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
 
-        $products = Product::with(['series', 'category', 'images', 'primaryImage'])
+        $products = Product::with(['series', 'category', 'images', 'primaryImage', 'variations'])
             ->orderBy('sort_order')
             ->latest()
             ->get();
@@ -160,22 +182,69 @@ class AdminApiController extends Controller
             'is_featured' => 'boolean',
             'is_new_arrival' => 'boolean',
             'images' => 'nullable|array',
+            'variations' => 'nullable|array',
         ]);
 
         $product = Product::create($validated);
 
+        // Save Media (Images & Videos)
         if (!empty($validated['images'])) {
-            foreach ($validated['images'] as $idx => $imgUrl) {
-                ProductImage::create([
-                    'product_id' => $product->id,
-                    'url' => is_array($imgUrl) ? ($imgUrl['url'] ?? '') : $imgUrl,
-                    'is_primary' => $idx === 0,
-                    'sort_order' => $idx,
-                ]);
+            foreach ($validated['images'] as $idx => $img) {
+                $url = is_array($img) ? ($img['url'] ?? '') : $img;
+                $mediaType = is_array($img) ? ($img['media_type'] ?? (str_contains($url, '.mp4') || str_contains($url, '/video/') ? 'video' : 'image')) : 'image';
+                $thumbUrl = is_array($img) ? ($img['thumbnail_url'] ?? null) : null;
+                $isPrimary = is_array($img) ? ($img['is_primary'] ?? ($idx === 0)) : ($idx === 0);
+
+                if ($url) {
+                    ProductImage::create([
+                        'product_id' => $product->id,
+                        'url' => $url,
+                        'media_type' => $mediaType,
+                        'thumbnail_url' => $thumbUrl,
+                        'is_primary' => $isPrimary,
+                        'sort_order' => $idx,
+                    ]);
+                }
             }
         }
 
-        return response()->json(['success' => true, 'product' => $product->load(['series', 'images', 'primaryImage']), 'message' => 'Figure created!']);
+        // Save Scale / Height Variations with Dynamic Pricing
+        if (!empty($validated['variations'])) {
+            foreach ($validated['variations'] as $idx => $v) {
+                \App\Models\ProductVariation::create([
+                    'product_id' => $product->id,
+                    'scale' => $v['scale'] ?? '1/6',
+                    'scale_label' => $v['scale_label'] ?? (($v['scale'] ?? '1/6') . ' Scale (' . ($v['height_cm'] ?? $product->height_cm) . ' cm)'),
+                    'height_cm' => $v['height_cm'] ?? $product->height_cm,
+                    'price' => $v['price'] ?? $product->price,
+                    'compare_price' => $v['compare_price'] ?? null,
+                    'sku' => $v['sku'] ?? ($product->sku . '-' . ($v['scale'] ?? $idx)),
+                    'stock_qty' => $v['stock_qty'] ?? $product->stock_qty,
+                    'is_default' => !empty($v['is_default']) || $idx === 0,
+                    'sort_order' => $idx,
+                ]);
+            }
+        } else {
+            // Create a default variation matching base figure
+            \App\Models\ProductVariation::create([
+                'product_id' => $product->id,
+                'scale' => '1/6',
+                'scale_label' => '1/6 Scale Standard (' . ($product->height_cm ?? 26.0) . ' cm)',
+                'height_cm' => $product->height_cm ?? 26.0,
+                'price' => $product->price,
+                'compare_price' => $product->compare_price,
+                'sku' => $product->sku,
+                'stock_qty' => $product->stock_qty,
+                'is_default' => true,
+                'sort_order' => 0,
+            ]);
+        }
+
+        return response()->json([
+            'success' => true,
+            'product' => $product->load(['series', 'images', 'primaryImage', 'variations']),
+            'message' => 'Figure and scale variations created!',
+        ]);
     }
 
     public function updateProduct(Request $request, int $id): JsonResponse
@@ -203,26 +272,57 @@ class AdminApiController extends Controller
             'is_featured' => 'boolean',
             'is_new_arrival' => 'boolean',
             'images' => 'nullable|array',
+            'variations' => 'nullable|array',
         ]);
 
         $product->update($validated);
 
+        // Update Media Images & Videos
         if (isset($validated['images'])) {
             $product->images()->delete();
-            foreach ($validated['images'] as $idx => $imgUrl) {
-                $url = is_array($imgUrl) ? ($imgUrl['url'] ?? '') : $imgUrl;
+            foreach ($validated['images'] as $idx => $img) {
+                $url = is_array($img) ? ($img['url'] ?? '') : $img;
+                $mediaType = is_array($img) ? ($img['media_type'] ?? (str_contains($url, '.mp4') || str_contains($url, '/video/') ? 'video' : 'image')) : 'image';
+                $thumbUrl = is_array($img) ? ($img['thumbnail_url'] ?? null) : null;
+                $isPrimary = is_array($img) ? ($img['is_primary'] ?? ($idx === 0)) : ($idx === 0);
+
                 if ($url) {
                     ProductImage::create([
                         'product_id' => $product->id,
                         'url' => $url,
-                        'is_primary' => $idx === 0,
+                        'media_type' => $mediaType,
+                        'thumbnail_url' => $thumbUrl,
+                        'is_primary' => $isPrimary,
                         'sort_order' => $idx,
                     ]);
                 }
             }
         }
 
-        return response()->json(['success' => true, 'product' => $product->load(['series', 'images', 'primaryImage']), 'message' => 'Figure updated!']);
+        // Update Variations
+        if (isset($validated['variations'])) {
+            $product->variations()->delete();
+            foreach ($validated['variations'] as $idx => $v) {
+                \App\Models\ProductVariation::create([
+                    'product_id' => $product->id,
+                    'scale' => $v['scale'] ?? '1/6',
+                    'scale_label' => $v['scale_label'] ?? (($v['scale'] ?? '1/6') . ' Scale (' . ($v['height_cm'] ?? $product->height_cm) . ' cm)'),
+                    'height_cm' => $v['height_cm'] ?? $product->height_cm,
+                    'price' => $v['price'] ?? $product->price,
+                    'compare_price' => $v['compare_price'] ?? null,
+                    'sku' => $v['sku'] ?? ($product->sku . '-' . ($v['scale'] ?? $idx)),
+                    'stock_qty' => $v['stock_qty'] ?? $product->stock_qty,
+                    'is_default' => !empty($v['is_default']) || $idx === 0,
+                    'sort_order' => $idx,
+                ]);
+            }
+        }
+
+        return response()->json([
+            'success' => true,
+            'product' => $product->load(['series', 'images', 'primaryImage', 'variations']),
+            'message' => 'Figure and scale variations updated!',
+        ]);
     }
 
     public function deleteProduct(Request $request, int $id): JsonResponse
@@ -515,6 +615,10 @@ class AdminApiController extends Controller
             'cod_enabled' => (bool) $this->settingService->get('cod_enabled', true),
             'cod_charge' => (float) $this->settingService->get('cod_charge', 2.0),
             'razorpay_key_id' => $this->settingService->get('razorpay_key_id', 'rzp_test_sampleKey123'),
+            'cloudinary_cloud_name' => $this->settingService->get('cloudinary_cloud_name', env('CLOUDINARY_CLOUD_NAME', '')),
+            'cloudinary_api_key' => $this->settingService->get('cloudinary_api_key', env('CLOUDINARY_API_KEY', '')),
+            'cloudinary_api_secret' => $this->settingService->get('cloudinary_api_secret', env('CLOUDINARY_API_SECRET', '')),
+            'cloudinary_upload_preset' => $this->settingService->get('cloudinary_upload_preset', env('CLOUDINARY_UPLOAD_PRESET', '')),
             'instagram_url' => $this->settingService->get('instagram_url', 'https://instagram.com/protokeylabs'),
             'etsy_url' => $this->settingService->get('etsy_url', 'https://etsy.com/shop/ProtoKeyLabs'),
         ];

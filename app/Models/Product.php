@@ -96,6 +96,16 @@ class Product extends Model
         return $this->hasMany(Review::class)->where('is_approved', true);
     }
 
+    public function variations(): HasMany
+    {
+        return $this->hasMany(ProductVariation::class)->orderBy('sort_order');
+    }
+
+    public function defaultVariation(): HasOne
+    {
+        return $this->hasOne(ProductVariation::class)->where('is_default', true);
+    }
+
     public function orderItems(): HasMany
     {
         return $this->hasMany(OrderItem::class);

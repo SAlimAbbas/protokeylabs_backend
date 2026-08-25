@@ -13,6 +13,8 @@ class ProductImage extends Model
     protected $fillable = [
         'product_id',
         'url',
+        'media_type',
+        'thumbnail_url',
         'cloudinary_public_id',
         'alt_text',
         'sort_order',

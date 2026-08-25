@@ -57,6 +57,7 @@ Route::prefix('admin')->group(function () {
     Route::post('/auth/logout', [AdminApiController::class, 'logout']);
 
     Route::get('/stats', [AdminApiController::class, 'stats']);
+    Route::post('/media/upload', [AdminApiController::class, 'uploadMedia']);
 
     // Products CRUD
     Route::get('/products', [AdminApiController::class, 'getProducts']);

@@ -13,7 +13,9 @@ class OrderItem extends Model
     protected $fillable = [
         'order_id',
         'product_id',
+        'variation_id',
         'product_name',
+        'scale',
         'product_sku',
         'product_image',
         'product_series',

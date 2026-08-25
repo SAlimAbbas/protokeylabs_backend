@@ -27,22 +27,33 @@ class OrderService
             $orderItemsData = [];
 
             foreach ($items as $item) {
-                $product = Product::with('series', 'primaryImage')->findOrFail($item['product_id']);
+                $product = Product::with(['series', 'primaryImage', 'variations'])->findOrFail($item['product_id']);
 
-                if ($product->stock_qty < $item['qty']) {
-                    throw new \Exception("Product {$product->name} does not have sufficient stock ({$product->stock_qty} available).");
+                $variation = !empty($item['variation_id'])
+                    ? \App\Models\ProductVariation::find($item['variation_id'])
+                    : (!empty($item['scale']) ? $product->variations->firstWhere('scale', $item['scale']) : null);
+
+                $unitPrice = $variation ? (float) $variation->price : (float) $product->price;
+                $sku = $variation ? ($variation->sku ?? $product->sku) : $product->sku;
+                $scale = $variation ? $variation->scale : ($item['scale'] ?? '1/6');
+                $availableStock = $variation ? $variation->stock_qty : $product->stock_qty;
+
+                if ($availableStock < $item['qty']) {
+                    throw new \Exception("Product {$product->name} ({$scale} Scale) does not have sufficient stock ({$availableStock} available).");
                 }
 
-                $lineSubtotal = (float) ($product->price * $item['qty']);
+                $lineSubtotal = (float) ($unitPrice * $item['qty']);
                 $subtotal += $lineSubtotal;
 
                 $orderItemsData[] = [
                     'product_id' => $product->id,
+                    'variation_id' => $variation?->id,
                     'product_name' => $product->name,
-                    'product_sku' => $product->sku,
+                    'scale' => $scale,
+                    'product_sku' => $sku,
                     'product_image' => $product->primary_image_url,
                     'product_series' => $product->series?->name ?? 'Collector Series',
-                    'price' => $product->price,
+                    'price' => $unitPrice,
                     'qty' => $item['qty'],
                     'subtotal' => $lineSubtotal,
                 ];
