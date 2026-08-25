@@ -25,10 +25,17 @@ use Illuminate\Support\Facades\Route;
 |--------------------------------------------------------------------------
 */
 
-// Public Storefront
-Route::get('/', HomeController::class)->name('home');
-Route::get('/shop', [ShopController::class, 'index'])->name('shop.index');
-Route::get('/shop/{slug}', [ShopController::class, 'show'])->name('shop.show');
+// API Health & Status info
+Route::get('/', function () {
+    return response()->json([
+        'name' => 'ProtoKeyLabs API',
+        'status' => 'online',
+        'version' => '1.0.0',
+        'frontend_url' => 'http://localhost:3000',
+        'admin_api' => 'http://localhost:8000/api/admin',
+        'storefront_api' => 'http://localhost:8000/api',
+    ]);
+})->name('api.status');
 
 // Cart
 Route::prefix('cart')->name('cart.')->group(function () {
