@@ -58,6 +58,7 @@ Route::prefix('admin')->group(function () {
 
     Route::get('/stats', [AdminApiController::class, 'stats']);
     Route::post('/media/upload', [AdminApiController::class, 'uploadMedia']);
+    Route::post('/media/cloudinary-signature', [AdminApiController::class, 'cloudinarySignature']);
 
     // Products CRUD
     Route::get('/products', [AdminApiController::class, 'getProducts']);

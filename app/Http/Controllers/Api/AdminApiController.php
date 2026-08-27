@@ -145,6 +145,27 @@ class AdminApiController extends Controller
         return response()->json($result);
     }
 
+    public function cloudinarySignature(Request $request): JsonResponse
+    {
+        $admin = $this->resolveAdmin($request);
+        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
+
+        $params = $request->input('params', $request->all());
+        if (isset($params['params'])) {
+            $params = $params['params'];
+        }
+
+        $sigData = $this->cloudinaryService->generateSignature($params);
+
+        return response()->json([
+            'success' => true,
+            'signature' => $sigData['signature'],
+            'api_key' => $sigData['api_key'],
+            'cloud_name' => $sigData['cloud_name'],
+            'timestamp' => $sigData['timestamp'],
+        ]);
+    }
+
     // Products CRUD
     public function getProducts(Request $request): JsonResponse
     {
@@ -632,8 +653,12 @@ class AdminApiController extends Controller
         if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
 
         foreach ($request->all() as $key => $val) {
-            $isSecret = str_contains($key, 'secret');
-            $this->settingService->set($key, $val, 'general', $isSecret);
+            if ($val === null) continue;
+            // Never overwrite secrets with placeholder asterisks
+            if (is_string($val) && (str_starts_with($val, '***') || $val === '**********')) {
+                continue;
+            }
+            $this->settingService->set($key, is_string($val) ? trim($val) : $val, 'general', false);
         }
 
         return response()->json(['success' => true, 'message' => 'Studio settings saved successfully.']);
