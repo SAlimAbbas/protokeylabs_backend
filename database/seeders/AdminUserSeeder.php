@@ -11,7 +11,10 @@ class AdminUserSeeder extends Seeder
 {
     public function run(): void
     {
-        // Filament Admin Superuser
+        if (!app()->environment('local')) {
+            return;
+        }
+
         AdminUser::updateOrCreate(
             ['email' => 'admin@protokeylab.com'],
             [
@@ -21,7 +24,6 @@ class AdminUserSeeder extends Seeder
             ]
         );
 
-        // Demo Storefront Collector User
         User::updateOrCreate(
             ['email' => 'collector@protokeylab.com'],
             [

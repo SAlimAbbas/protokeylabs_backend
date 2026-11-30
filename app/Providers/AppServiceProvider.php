@@ -2,23 +2,107 @@
 
 namespace App\Providers;
 
+use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
 {
-    /**
-     * Register any application services.
-     */
     public function register(): void
     {
         //
     }
 
-    /**
-     * Bootstrap any application services.
-     */
     public function boot(): void
     {
-        //
+        $json429 = function (Request $request, array $headers) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Too many requests. Please try again later.',
+            ], 429, $headers);
+        };
+
+        RateLimiter::for('public-read', fn (Request $request) =>
+            Limit::perMinute(120)->by($request->ip())->response($json429)
+        );
+
+        RateLimiter::for('search', fn (Request $request) =>
+            Limit::perMinute(40)->by($request->ip())->response($json429)
+        );
+
+        RateLimiter::for('login', function (Request $request) use ($json429) {
+            $email = strtolower(trim((string) $request->input('email', '')));
+            $ipLimit = Limit::perMinute(30)->by($request->ip())->response($json429);
+
+            if ($email === '') {
+                return [$ipLimit];
+            }
+
+            return [
+                Limit::perMinute(5)->by($email . '|' . $request->ip())->response($json429),
+                $ipLimit,
+            ];
+        });
+
+        RateLimiter::for('admin-login', function (Request $request) use ($json429) {
+            $email = strtolower(trim((string) $request->input('email', '')));
+
+            return Limit::perMinutes(15, 5)
+                ->by($email . '|' . $request->ip())
+                ->response($json429);
+        });
+
+        RateLimiter::for('register', fn (Request $request) =>
+            Limit::perHour(5)->by($request->ip())->response($json429)
+        );
+
+        RateLimiter::for('password', function (Request $request) use ($json429) {
+            $email = strtolower(trim((string) $request->input('email', '')));
+
+            return [
+                Limit::perHour(3)->by('pw_email:' . $email)->response($json429),
+                Limit::perHour(10)->by('pw_ip:' . $request->ip())->response($json429),
+            ];
+        });
+
+        RateLimiter::for('checkout', fn (Request $request) =>
+            Limit::perMinutes(10, 10)
+                ->by($request->user()?->id ? 'u:' . $request->user()->id : 'ip:' . $request->ip())
+                ->response($json429)
+        );
+
+        RateLimiter::for('coupon', fn (Request $request) =>
+            Limit::perMinute(10)->by($request->ip())->response($json429)
+        );
+
+        RateLimiter::for('forms', fn (Request $request) => [
+            Limit::perMinutes(10, 3)->by('forms_10m:' . $request->ip())->response($json429),
+            Limit::perDay(10)->by('forms_day:' . $request->ip())->response($json429),
+        ]);
+
+        RateLimiter::for('review', fn (Request $request) =>
+            Limit::perHour(5)
+                ->by($request->user()?->id ? 'rev_u:' . $request->user()->id : 'rev_ip:' . $request->ip())
+                ->response($json429)
+        );
+
+        RateLimiter::for('account', fn (Request $request) =>
+            Limit::perMinute(60)
+                ->by($request->user()?->id ? 'acc_u:' . $request->user()->id : 'acc_ip:' . $request->ip())
+                ->response($json429)
+        );
+
+        RateLimiter::for('admin', function (Request $request) use ($json429) {
+            $admin = $request->attributes->get('admin_user') ?? $request->user('admin');
+
+            return Limit::perMinute(120)
+                ->by($admin ? 'adm:' . $admin->id : 'adm_ip:' . $request->ip())
+                ->response($json429);
+        });
+
+        RateLimiter::for('webhook', fn (Request $request) =>
+            Limit::perMinute(300)->by($request->ip())->response($json429)
+        );
     }
 }
