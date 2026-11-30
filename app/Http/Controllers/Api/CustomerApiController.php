@@ -3,6 +3,9 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Http\Resources\OrderResource;
+use App\Http\Resources\ProductResource;
+use App\Http\Resources\ReviewResource;
 use App\Models\Address;
 use App\Models\CartItem;
 use App\Models\Order;
@@ -10,30 +13,35 @@ use App\Models\Product;
 use App\Models\Review;
 use App\Models\User;
 use App\Models\Wishlist;
+use App\Services\GoogleAuthService;
 use App\Services\OrderService;
-use App\Services\SettingService;
+use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
+use Illuminate\Http\Response as HttpResponse;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Password;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class CustomerApiController extends Controller
 {
     public function __construct(
         protected OrderService $orderService,
-        protected SettingService $settingService
+        protected GoogleAuthService $googleAuthService
     ) {}
 
     public function register(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'email' => 'required|email|unique:users,email',
-            'password' => 'required|string|min:8',
+            'name' => ['required', 'string', 'max:255'],
+            'email' => ['required', 'email', 'max:255', 'unique:users,email'],
+            'password' => ['required', 'string', 'min:8', 'confirmed'],
             'phone' => ['nullable', 'string', 'max:20', 'regex:/^[\d\s+\-()]{7,20}$/'],
         ], [
             'phone.regex' => 'Phone number must contain only numbers and standard symbols (+, -, ()). Letters are not allowed.',
@@ -41,17 +49,12 @@ class CustomerApiController extends Controller
 
         $user = User::create([
             'name' => $validated['name'],
-            'email' => $validated['email'],
+            'email' => strtolower(trim($validated['email'])),
             'password' => Hash::make($validated['password']),
             'phone' => $validated['phone'] ?? null,
             'is_active' => true,
         ]);
 
-        $token = Str::random(60);
-        $user->remember_token = $token;
-        $user->save();
-
-        // Auto-merge any guest session cart & wishlist sent during registration
         if ($request->has('session_cart') && is_array($request->session_cart)) {
             $this->mergeCartItems($user, $request->session_cart);
         }
@@ -59,32 +62,33 @@ class CustomerApiController extends Controller
             $this->mergeWishlistItems($user, $request->session_wishlist);
         }
 
+        $this->startCustomerSession($request, $user);
+
+        try {
+            $user->sendEmailVerificationNotification();
+        } catch (\Throwable $e) {
+            Log::warning('Email verification send failed on register: ' . $e->getMessage());
+        }
+
         return response()->json([
             'success' => true,
-            'user' => [
-                'id' => $user->id,
-                'name' => $user->name,
-                'email' => $user->email,
-                'phone' => $user->phone,
-                'avatar' => $user->avatar_url,
-            ],
-            'token' => $token,
+            'user' => $this->formatUser($user),
             'cart_items' => $this->formatCartItems($user),
             'wishlist_ids' => Wishlist::where('user_id', $user->id)->pluck('product_id')->toArray(),
-            'message' => 'Welcome to ProtoKeyLabs!',
+            'message' => 'Account created successfully.',
         ]);
     }
 
     public function login(Request $request): JsonResponse
     {
-        $request->validate([
-            'email' => 'required|email',
-            'password' => 'required|string',
+        $validated = $request->validate([
+            'email' => ['required', 'email'],
+            'password' => ['required', 'string'],
         ]);
 
-        $user = User::where('email', $request->email)->first();
+        $user = User::where('email', strtolower(trim($validated['email'])))->first();
 
-        if (!$user || !Hash::check($request->password, $user->password)) {
+        if (!$user || !Hash::check($validated['password'], (string) $user->password)) {
             return response()->json([
                 'success' => false,
                 'message' => 'Invalid email address or password.',
@@ -98,11 +102,6 @@ class CustomerApiController extends Controller
             ], 403);
         }
 
-        $token = Str::random(60);
-        $user->remember_token = $token;
-        $user->save();
-
-        // Auto-merge any guest session cart & wishlist sent during login
         if ($request->has('session_cart') && is_array($request->session_cart)) {
             $this->mergeCartItems($user, $request->session_cart);
         }
@@ -110,16 +109,11 @@ class CustomerApiController extends Controller
             $this->mergeWishlistItems($user, $request->session_wishlist);
         }
 
+        $this->startCustomerSession($request, $user);
+
         return response()->json([
             'success' => true,
-            'user' => [
-                'id' => $user->id,
-                'name' => $user->name,
-                'email' => $user->email,
-                'phone' => $user->phone,
-                'avatar' => $user->avatar_url,
-            ],
-            'token' => $token,
+            'user' => $this->formatUser($user),
             'cart_items' => $this->formatCartItems($user),
             'wishlist_ids' => Wishlist::where('user_id', $user->id)->pluck('product_id')->toArray(),
             'message' => 'Signed in successfully.',
@@ -128,20 +122,12 @@ class CustomerApiController extends Controller
 
     public function me(Request $request): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) {
-            return response()->json(['success' => false, 'message' => 'Unauthenticated.'], 401);
-        }
+        /** @var User $user */
+        $user = $request->user();
 
         return response()->json([
             'success' => true,
-            'user' => [
-                'id' => $user->id,
-                'name' => $user->name,
-                'email' => $user->email,
-                'phone' => $user->phone,
-                'avatar' => $user->avatar_url,
-            ],
+            'user' => $this->formatUser($user),
             'cart_items' => $this->formatCartItems($user),
             'wishlist_ids' => Wishlist::where('user_id', $user->id)->pluck('product_id')->toArray(),
         ]);
@@ -149,525 +135,413 @@ class CustomerApiController extends Controller
 
     public function logout(Request $request): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
+        $user = $request->user();
         if ($user) {
-            $user->remember_token = null;
-            $user->save();
+            $user->tokens()->delete();
+        }
+
+        if ($request->hasSession()) {
+            Auth::guard('web')->logout();
+            $request->session()->forget('user_auth_version');
+            $request->session()->regenerateToken();
         }
 
         return response()->json(['success' => true, 'message' => 'Signed out.']);
     }
 
     // =========================================================================
-    // Google OAuth Authentication
+    // Email Verification
     // =========================================================================
 
-    /**
-     * Resolve Google OAuth settings and URLs
-     */
-    protected function getGoogleConfig(): array
+    public function resendVerificationEmail(Request $request): JsonResponse
     {
-        $clientId = $this->settingService->get('google_client_id') ?: env('GOOGLE_CLIENT_ID', '');
-        $clientSecret = $this->settingService->get('google_client_secret') ?: env('GOOGLE_CLIENT_SECRET', '');
-        $redirectUri = env('GOOGLE_REDIRECT_URI') ?: url('/api/auth/google/callback');
-        $frontendUrl = env('FRONTEND_URL', 'http://localhost:3000');
+        /** @var User $user */
+        $user = $request->user();
 
-        return [
-            'client_id' => trim((string) $clientId),
-            'client_secret' => trim((string) $clientSecret),
-            'redirect_uri' => $redirectUri,
-            'frontend_url' => rtrim($frontendUrl, '/'),
-            'configured' => !empty($clientId) && !empty($clientSecret) && !str_contains($clientId, 'placeholder'),
-        ];
+        if ($user->hasVerifiedEmail() && empty($user->pending_email)) {
+            return response()->json(['success' => true, 'message' => 'Email address is already verified.']);
+        }
+
+        $user->sendEmailVerificationNotification();
+
+        return response()->json(['success' => true, 'message' => 'Verification link sent.']);
     }
 
-    /**
-     * Get Google OAuth authorization URL as JSON
-     */
+    public function verifyEmail(Request $request, int $id, string $hash): JsonResponse
+    {
+        $user = User::findOrFail($id);
+
+        $expectedEmail = $user->pending_email ?: $user->email;
+        if (!hash_equals(sha1($expectedEmail), $hash)) {
+            return response()->json(['success' => false, 'message' => 'Invalid verification link.'], 403);
+        }
+
+        if (!empty($user->pending_email)) {
+            $user->email = $user->pending_email;
+            $user->pending_email = null;
+        }
+
+        if (!$user->hasVerifiedEmail()) {
+            $user->markEmailAsVerified();
+        } else {
+            $user->save();
+        }
+
+        return response()->json(['success' => true, 'message' => 'Email address verified.']);
+    }
+
+    // =========================================================================
+    // Google OAuth Authentication (SEC-08, SEC-09, SEC-14)
+    // =========================================================================
+
+    protected function sanitizeRelativeRedirect(?string $path): string
+    {
+        $path = trim((string) $path);
+        if (
+            $path === ''
+            || !str_starts_with($path, '/')
+            || str_starts_with($path, '//')
+            || str_contains($path, '\\')
+        ) {
+            return '/account/orders';
+        }
+
+        return $path;
+    }
+
     public function getGoogleAuthUrl(Request $request): JsonResponse
     {
-        $config = $this->getGoogleConfig();
+        $safeRedirect = $this->sanitizeRelativeRedirect($request->query('redirect'));
 
-        $targetRedirect = $request->query('redirect', '/account/orders');
-        $sessionCart = $request->query('session_cart', []);
-        $sessionWishlist = $request->query('session_wishlist', []);
-
-        $stateData = [
-            'redirect' => $targetRedirect,
-            'session_cart' => is_string($sessionCart) ? json_decode($sessionCart, true) : $sessionCart,
-            'session_wishlist' => is_string($sessionWishlist) ? json_decode($sessionWishlist, true) : $sessionWishlist,
-            'ts' => time(),
-        ];
-        $state = base64_encode(json_encode($stateData));
-
-        if (!$config['configured']) {
+        if (!$this->googleAuthService->isConfigured()) {
             return response()->json([
                 'success' => true,
                 'configured' => false,
-                'client_id' => $config['client_id'],
                 'url' => null,
-                'message' => 'Google Client ID and Secret are not configured yet in Admin Settings.',
+                'message' => 'Google OAuth is not configured on the server.',
             ]);
         }
 
-        $params = [
-            'client_id' => $config['client_id'],
-            'redirect_uri' => $config['redirect_uri'],
-            'response_type' => 'code',
-            'scope' => 'openid email profile',
-            'access_type' => 'offline',
-            'prompt' => 'select_account',
-            'state' => $state,
-        ];
-
-        $authUrl = 'https://accounts.google.com/o/oauth2/v2/auth?' . http_build_query($params);
+        $authUrl = $this->createGoogleAuthorizationUrl($safeRedirect);
 
         return response()->json([
             'success' => true,
             'configured' => true,
-            'client_id' => $config['client_id'],
             'url' => $authUrl,
         ]);
     }
 
-    /**
-     * Redirect browser directly to Google sign-in
-     */
     public function googleRedirect(Request $request)
     {
-        $config = $this->getGoogleConfig();
-        $frontendUrl = $config['frontend_url'];
+        $safeRedirect = $this->sanitizeRelativeRedirect($request->query('redirect'));
+        $frontendUrl = config('services.frontend.url', 'http://localhost:3000');
 
-        $targetRedirect = $request->query('redirect', '/account/orders');
-        $sessionCart = $request->query('session_cart', []);
-        $sessionWishlist = $request->query('session_wishlist', []);
+        if (!$this->googleAuthService->isConfigured()) {
+            return redirect()->away($frontendUrl . '/auth/callback?error=oauth_unconfigured');
+        }
 
-        $stateData = [
-            'redirect' => $targetRedirect,
-            'session_cart' => is_string($sessionCart) ? json_decode($sessionCart, true) : $sessionCart,
-            'session_wishlist' => is_string($sessionWishlist) ? json_decode($sessionWishlist, true) : $sessionWishlist,
-            'ts' => time(),
-        ];
-        $state = base64_encode(json_encode($stateData));
+        return redirect()->away($this->createGoogleAuthorizationUrl($safeRedirect));
+    }
 
-        if (!$config['configured']) {
-            // Forward cleanly to frontend callback with clear notification
-            return redirect()->away($frontendUrl . '/auth/callback?not_configured=1&redirect=' . urlencode($targetRedirect));
+    protected function createGoogleAuthorizationUrl(string $safeRedirect): string
+    {
+        $state = Str::random(40);
+        $codeVerifier = Str::random(64);
+        $codeChallenge = rtrim(strtr(base64_encode(hash('sha256', $codeVerifier, true)), '+/', '-_'), '=');
+
+        Cache::put("oauth_state:{$state}", [
+            'redirect' => $safeRedirect,
+            'code_verifier' => $codeVerifier,
+        ], now()->addMinutes(10));
+
+        $redirectUri = config('services.google.redirect');
+        if (str_starts_with((string) $redirectUri, '/')) {
+            $redirectUri = url($redirectUri);
         }
 
         $params = [
-            'client_id' => $config['client_id'],
-            'redirect_uri' => $config['redirect_uri'],
+            'client_id' => $this->googleAuthService->getClientId(),
+            'redirect_uri' => $redirectUri,
             'response_type' => 'code',
             'scope' => 'openid email profile',
             'access_type' => 'offline',
             'prompt' => 'select_account',
             'state' => $state,
+            'code_challenge' => $codeChallenge,
+            'code_challenge_method' => 'S256',
         ];
 
-        $authUrl = 'https://accounts.google.com/o/oauth2/v2/auth?' . http_build_query($params);
-
-        return redirect()->away($authUrl);
+        return 'https://accounts.google.com/o/oauth2/v2/auth?' . http_build_query($params);
     }
 
-    /**
-     * Process redirect callback from Google OAuth
-     */
     public function googleCallback(Request $request)
     {
-        $config = $this->getGoogleConfig();
-        $frontendUrl = $config['frontend_url'];
+        $frontendUrl = config('services.frontend.url', 'http://localhost:3000');
 
-        // Decode state
-        $stateData = [];
-        if ($request->has('state')) {
-            try {
-                $decoded = json_decode(base64_decode($request->query('state')), true);
-                if (is_array($decoded)) {
-                    $stateData = $decoded;
-                }
-            } catch (\Throwable $e) {}
+        $stateKey = (string) $request->query('state', '');
+        $stateData = $stateKey !== '' ? Cache::pull("oauth_state:{$stateKey}") : null;
+
+        if (!is_array($stateData)) {
+            return redirect()->away($frontendUrl . '/auth/callback?error=invalid_state');
         }
 
-        $targetRedirect = $stateData['redirect'] ?? '/account/orders';
-        $sessionCart = $stateData['session_cart'] ?? [];
-        $sessionWishlist = $stateData['session_wishlist'] ?? [];
+        $safeRedirect = $this->sanitizeRelativeRedirect($stateData['redirect'] ?? '/account/orders');
 
         if ($request->has('error')) {
-            $error = $request->query('error_description') ?: $request->query('error');
-            return redirect()->away($frontendUrl . '/auth/callback?error=' . urlencode($error));
+            return redirect()->away($frontendUrl . '/auth/callback?error=oauth_denied');
         }
 
-        $code = $request->query('code');
-        if (!$code) {
-            return redirect()->away($frontendUrl . '/auth/callback?error=' . urlencode('No authorization code returned from Google.'));
+        $code = (string) $request->query('code', '');
+        if ($code === '' || !$this->googleAuthService->isConfigured()) {
+            return redirect()->away($frontendUrl . '/auth/callback?error=oauth_failed');
         }
 
         try {
-            // Exchange code with Google
+            $redirectUri = config('services.google.redirect');
+            if (str_starts_with((string) $redirectUri, '/')) {
+                $redirectUri = url($redirectUri);
+            }
+
             $tokenResponse = Http::asForm()->timeout(15)->post('https://oauth2.googleapis.com/token', [
                 'code' => $code,
-                'client_id' => $config['client_id'],
-                'client_secret' => $config['client_secret'],
-                'redirect_uri' => $config['redirect_uri'],
+                'client_id' => $this->googleAuthService->getClientId(),
+                'client_secret' => config('services.google.client_secret'),
+                'redirect_uri' => $redirectUri,
                 'grant_type' => 'authorization_code',
+                'code_verifier' => $stateData['code_verifier'],
             ]);
 
             if (!$tokenResponse->successful()) {
-                Log::error('Google OAuth token exchange failed', ['response' => $tokenResponse->json()]);
-                $msg = $tokenResponse->json('error_description') ?: 'Failed to authenticate authorization code with Google.';
-                return redirect()->away($frontendUrl . '/auth/callback?error=' . urlencode($msg));
+                return redirect()->away($frontendUrl . '/auth/callback?error=oauth_failed');
             }
 
-            $tokenData = $tokenResponse->json();
-            $accessToken = $tokenData['access_token'] ?? null;
-            $idToken = $tokenData['id_token'] ?? null;
+            $idToken = (string) ($tokenResponse->json('id_token') ?? '');
+            $claims = $idToken !== '' ? $this->googleAuthService->verifyIdToken($idToken) : null;
 
-            // Fetch user profile
-            $userInfoResponse = Http::withToken($accessToken)->timeout(10)->get('https://www.googleapis.com/oauth2/v3/userinfo');
-            if (!$userInfoResponse->successful() && $idToken) {
-                $userInfoResponse = Http::timeout(10)->get("https://oauth2.googleapis.com/tokeninfo?id_token={$idToken}");
+            if (!$claims) {
+                return redirect()->away($frontendUrl . '/auth/callback?error=unverified_email');
             }
 
-            if (!$userInfoResponse->successful()) {
-                return redirect()->away($frontendUrl . '/auth/callback?error=' . urlencode('Failed to retrieve profile information from Google.'));
-            }
-
-            $googleUser = $userInfoResponse->json();
-            $googleId = $googleUser['sub'] ?? null;
-            $email = $googleUser['email'] ?? null;
-            $name = $googleUser['name'] ?? ($googleUser['given_name'] ?? 'Google Collector');
-            $avatar = $googleUser['picture'] ?? null;
-
-            if (!$email) {
-                return redirect()->away($frontendUrl . '/auth/callback?error=' . urlencode('Google did not provide an email address.'));
-            }
-
-            $user = User::where('google_id', $googleId)->orWhere('email', $email)->first();
-
-            if (!$user) {
-                $user = User::create([
-                    'name' => $name,
-                    'email' => $email,
-                    'google_id' => $googleId,
-                    'avatar' => $avatar,
-                    'password' => Hash::make(Str::random(32)),
-                    'is_active' => true,
-                    'email_verified_at' => now(),
-                ]);
-            } else {
-                $user->google_id = $googleId;
-                if ($avatar && empty($user->avatar)) {
-                    $user->avatar = $avatar;
-                }
-                if (!$user->email_verified_at) {
-                    $user->email_verified_at = now();
-                }
-                $user->save();
+            $user = $this->resolveGoogleUser($claims);
+            if ($user instanceof JsonResponse) {
+                return redirect()->away($frontendUrl . '/auth/callback?error=password_signin_required');
             }
 
             if (!$user->is_active) {
-                return redirect()->away($frontendUrl . '/auth/callback?error=' . urlencode('Your collector account has been deactivated. Please contact support.'));
+                return redirect()->away($frontendUrl . '/auth/callback?error=account_disabled');
             }
 
-            $token = Str::random(60);
-            $user->remember_token = $token;
-            $user->save();
+            $exchangeCode = bin2hex(random_bytes(32));
+            Cache::put("oauth_exchange:{$exchangeCode}", ['user_id' => $user->id], now()->addSeconds(60));
 
-            // Merge guest items
-            if (!empty($sessionCart) && is_array($sessionCart)) {
-                $this->mergeCartItems($user, $sessionCart);
-            }
-            if (!empty($sessionWishlist) && is_array($sessionWishlist)) {
-                $this->mergeWishlistItems($user, $sessionWishlist);
-            }
-
-            return redirect()->away($frontendUrl . '/auth/callback?token=' . urlencode($token) . '&redirect=' . urlencode($targetRedirect));
+            return redirect()->away(
+                $frontendUrl . '/auth/callback?code=' . urlencode($exchangeCode) . '&redirect=' . urlencode($safeRedirect)
+            );
         } catch (\Throwable $e) {
-            Log::error('Google OAuth callback error: ' . $e->getMessage(), ['trace' => $e->getTraceAsString()]);
-            return redirect()->away($frontendUrl . '/auth/callback?error=' . urlencode('Google Authentication Error: ' . $e->getMessage()));
+            Log::error('Google OAuth callback error', ['exception' => get_class($e)]);
+            return redirect()->away($frontendUrl . '/auth/callback?error=oauth_failed');
         }
     }
 
-    /**
-     * Direct Google Credential verification endpoint (POST /api/auth/google)
-     * Handles Google Identity Services token or instant demo collector sign-in
-     */
-    public function googleVerify(Request $request): JsonResponse
+    public function exchangeGoogleCode(Request $request): JsonResponse
     {
-        $credential = $request->input('credential');
-        $isDemo = $request->boolean('is_demo') 
-            || filter_var($request->input('is_demo'), FILTER_VALIDATE_BOOLEAN)
-            || filter_var($request->input('demo'), FILTER_VALIDATE_BOOLEAN);
+        $validated = $request->validate([
+            'code' => ['required', 'string', 'max:128'],
+            'session_cart' => ['nullable', 'array'],
+            'session_wishlist' => ['nullable', 'array'],
+        ]);
 
-        // Immediate demo collector sign-in
-        if ($isDemo) {
-            $user = User::firstOrCreate(
-                ['email' => 'collector.saiyan@gmail.com'],
-                [
-                    'name' => 'Son Goku (Collector)',
-                    'google_id' => 'google_demo_saiyan_9001',
-                    'avatar' => 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&auto=format&fit=crop&q=80',
-                    'password' => Hash::make(Str::random(32)),
-                    'is_active' => true,
-                    'email_verified_at' => now(),
-                ]
-            );
-
-            $token = Str::random(60);
-            $user->remember_token = $token;
-            $user->save();
-
-            if ($request->has('session_cart') && is_array($request->session_cart)) {
-                $this->mergeCartItems($user, $request->session_cart);
-            }
-            if ($request->has('session_wishlist') && is_array($request->session_wishlist)) {
-                $this->mergeWishlistItems($user, $request->session_wishlist);
-            }
-
-            return response()->json([
-                'success' => true,
-                'user' => [
-                    'id' => $user->id,
-                    'name' => $user->name,
-                    'email' => $user->email,
-                    'phone' => $user->phone,
-                    'avatar' => $user->avatar_url,
-                ],
-                'token' => $token,
-                'cart_items' => $this->formatCartItems($user),
-                'wishlist_ids' => Wishlist::where('user_id', $user->id)->pluck('product_id')->toArray(),
-                'message' => 'Signed in with Google (Demo Collector)!',
-            ]);
+        $payload = Cache::pull('oauth_exchange:' . $validated['code']);
+        if (!is_array($payload) || empty($payload['user_id'])) {
+            return response()->json(['success' => false, 'message' => 'Invalid or expired OAuth exchange code.'], 401);
         }
 
-        if (empty($credential)) {
+        $user = User::find($payload['user_id']);
+        if (!$user || !$user->is_active) {
+            return response()->json(['success' => false, 'message' => 'Account unavailable.'], 403);
+        }
+
+        if (!empty($validated['session_cart'])) {
+            $this->mergeCartItems($user, $validated['session_cart']);
+        }
+        if (!empty($validated['session_wishlist'])) {
+            $this->mergeWishlistItems($user, $validated['session_wishlist']);
+        }
+
+        $this->startCustomerSession($request, $user);
+
+        return response()->json([
+            'success' => true,
+            'user' => $this->formatUser($user),
+            'cart_items' => $this->formatCartItems($user),
+            'wishlist_ids' => Wishlist::where('user_id', $user->id)->pluck('product_id')->toArray(),
+            'message' => 'Signed in with Google successfully.',
+        ]);
+    }
+
+    public function googleVerify(Request $request): JsonResponse
+    {
+        if ($request->has('is_demo') || $request->has('demo')) {
             return response()->json([
                 'success' => false,
-                'message' => 'Google credential token is required.',
+                'message' => 'Demo sign-in is disabled.',
             ], 422);
         }
 
-        try {
-            $verifyResponse = Http::timeout(10)->get("https://oauth2.googleapis.com/tokeninfo?id_token={$credential}");
+        $validated = $request->validate([
+            'credential' => ['required', 'string'],
+            'session_cart' => ['nullable', 'array'],
+            'session_wishlist' => ['nullable', 'array'],
+        ]);
 
-            if (!$verifyResponse->successful()) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Invalid or expired Google credential token.',
-                ], 401);
-            }
-
-            $googleData = $verifyResponse->json();
-            $googleId = $googleData['sub'] ?? null;
-            $email = $googleData['email'] ?? null;
-            $name = $googleData['name'] ?? ($googleData['given_name'] ?? 'Google Collector');
-            $avatar = $googleData['picture'] ?? null;
-
-            if (!$email) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'No email address found for this Google account.',
-                ], 400);
-            }
-
-            $user = User::where('google_id', $googleId)->orWhere('email', $email)->first();
-
-            if (!$user) {
-                $user = User::create([
-                    'name' => $name,
-                    'email' => $email,
-                    'google_id' => $googleId,
-                    'avatar' => $avatar,
-                    'password' => Hash::make(Str::random(32)),
-                    'is_active' => true,
-                    'email_verified_at' => now(),
-                ]);
-            } else {
-                $user->google_id = $googleId;
-                if ($avatar && empty($user->avatar)) {
-                    $user->avatar = $avatar;
-                }
-                if (!$user->email_verified_at) {
-                    $user->email_verified_at = now();
-                }
-                $user->save();
-            }
-
-            if (!$user->is_active) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Your collector account has been deactivated.',
-                ], 403);
-            }
-
-            $token = Str::random(60);
-            $user->remember_token = $token;
-            $user->save();
-
-            if ($request->has('session_cart') && is_array($request->session_cart)) {
-                $this->mergeCartItems($user, $request->session_cart);
-            }
-            if ($request->has('session_wishlist') && is_array($request->session_wishlist)) {
-                $this->mergeWishlistItems($user, $request->session_wishlist);
-            }
-
-            return response()->json([
-                'success' => true,
-                'user' => [
-                    'id' => $user->id,
-                    'name' => $user->name,
-                    'email' => $user->email,
-                    'phone' => $user->phone,
-                    'avatar' => $user->avatar_url,
-                ],
-                'token' => $token,
-                'cart_items' => $this->formatCartItems($user),
-                'wishlist_ids' => Wishlist::where('user_id', $user->id)->pluck('product_id')->toArray(),
-                'message' => 'Signed in with Google successfully!',
-            ]);
-        } catch (\Throwable $e) {
-            Log::error('Google credential verification failed: ' . $e->getMessage());
+        $claims = $this->googleAuthService->verifyIdToken($validated['credential']);
+        if (!$claims) {
             return response()->json([
                 'success' => false,
-                'message' => 'Google token verification failed.',
-            ], 500);
+                'message' => 'Invalid or unverified Google credential.',
+            ], 401);
         }
+
+        $user = $this->resolveGoogleUser($claims);
+        if ($user instanceof JsonResponse) {
+            return $user;
+        }
+
+        if (!$user->is_active) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Your account has been deactivated.',
+            ], 403);
+        }
+
+        if (!empty($validated['session_cart'])) {
+            $this->mergeCartItems($user, $validated['session_cart']);
+        }
+        if (!empty($validated['session_wishlist'])) {
+            $this->mergeWishlistItems($user, $validated['session_wishlist']);
+        }
+
+        $this->startCustomerSession($request, $user);
+
+        return response()->json([
+            'success' => true,
+            'user' => $this->formatUser($user),
+            'cart_items' => $this->formatCartItems($user),
+            'wishlist_ids' => Wishlist::where('user_id', $user->id)->pluck('product_id')->toArray(),
+            'message' => 'Signed in with Google successfully.',
+        ]);
+    }
+
+    protected function resolveGoogleUser(array $claims): User|JsonResponse
+    {
+        $sub = $claims['sub'];
+        $email = $claims['email'];
+
+        $user = User::where('google_id', $sub)->first();
+        if ($user) {
+            return $user;
+        }
+
+        $existingByEmail = User::where('email', $email)->first();
+        if ($existingByEmail) {
+            if ($existingByEmail->email_verified_at === null) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Please sign in with your password and verify your email before linking Google.',
+                ], 409);
+            }
+
+            $existingByEmail->google_id = $sub;
+            if ($claims['picture'] && empty($existingByEmail->avatar)) {
+                $existingByEmail->avatar = $claims['picture'];
+            }
+            $existingByEmail->save();
+
+            return $existingByEmail;
+        }
+
+        return User::create([
+            'name' => $claims['name'],
+            'email' => $email,
+            'google_id' => $sub,
+            'avatar' => $claims['picture'],
+            'password' => Hash::make(Str::random(32)),
+            'is_active' => true,
+            'email_verified_at' => now(),
+        ]);
     }
 
     // =========================================================================
-    // Password Recovery & Reset
+    // Password Recovery & Reset (SEC-13)
     // =========================================================================
 
     public function forgotPassword(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'email' => 'required|email',
+            'email' => ['required', 'email'],
         ]);
 
-        $user = User::where('email', $validated['email'])->first();
-        if (!$user) {
-            return response()->json([
-                'success' => true,
-                'message' => 'If an account exists with that email, we have sent recovery instructions.',
-            ]);
-        }
-
-        $token = Str::random(64);
-
-        DB::table('password_reset_tokens')->updateOrInsert(
-            ['email' => $user->email],
-            [
-                'token' => Hash::make($token),
-                'created_at' => now(),
-            ]
-        );
-
-        $frontendUrl = env('FRONTEND_URL', 'http://localhost:3000');
-        $resetUrl = rtrim($frontendUrl, '/') . '/reset-password?token=' . urlencode($token) . '&email=' . urlencode($user->email);
-
-        $mailSent = false;
         try {
-            if (config('mail.mailers.smtp.password') || env('MAIL_PASSWORD')) {
-                Mail::send([], [], function ($message) use ($user, $resetUrl) {
-                    $html = "
-                    <div style='background-color:#0A0A0A;color:#F4F2EE;font-family:sans-serif;padding:32px;border-radius:16px;max-width:550px;margin:auto;border:1px solid #2A2A34;'>
-                        <div style='text-align:center;margin-bottom:24px;'>
-                            <h1 style='color:#E8A03A;letter-spacing:2px;margin:0;'>PROTOKEYLABS</h1>
-                            <p style='color:#8A8794;font-size:12px;margin-top:4px;'>ANIME RESIN STATUES & CUSTOM COMMISSIONS</p>
-                        </div>
-                        <h2 style='color:#F4F2EE;font-size:20px;margin-bottom:12px;'>Password Reset Request</h2>
-                        <p style='color:#A09FA8;font-size:14px;line-height:1.6;'>Hello {$user->name},</p>
-                        <p style='color:#A09FA8;font-size:14px;line-height:1.6;'>We received a request to reset your password for your ProtoKeyLabs collector vault. Click the button below to choose a new password:</p>
-                        <div style='text-align:center;margin:28px 0;'>
-                            <a href='{$resetUrl}' style='background-color:#E8A03A;color:#0A0A0A;font-weight:bold;text-decoration:none;padding:12px 28px;border-radius:8px;font-size:14px;display:inline-block;'>RESET PASSWORD</a>
-                        </div>
-                        <p style='color:#706E7A;font-size:12px;line-height:1.5;'>This password reset link is valid for 60 minutes. If you did not request a password reset, you can safely ignore this email.</p>
-                        <div style='border-top:1px solid #1E1E26;margin-top:24px;padding-top:16px;font-size:11px;color:#555;'>
-                            If you have trouble clicking the button, copy and paste this URL into your browser:<br/>
-                            <a href='{$resetUrl}' style='color:#E8A03A;'>{$resetUrl}</a>
-                        </div>
-                    </div>";
-                    $message->to($user->email, $user->name)
-                        ->subject('Reset Your ProtoKeyLabs Password')
-                        ->html($html);
-                });
-                $mailSent = true;
-            }
+            Password::broker()->sendResetLink([
+                'email' => strtolower(trim($validated['email'])),
+            ]);
         } catch (\Throwable $e) {
-            Log::warning('Password reset mail send failed: ' . $e->getMessage());
+            Log::warning('Password reset dispatch issue', ['exception' => get_class($e)]);
         }
 
         return response()->json([
             'success' => true,
-            'message' => 'Password reset instructions sent. Please check your inbox.',
-            'reset_url' => app()->environment('local') ? $resetUrl : null,
-            'mail_sent' => $mailSent,
+            'message' => 'If an account exists with that email, password recovery instructions have been sent.',
         ]);
     }
 
     public function resetPassword(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'token' => 'required|string',
-            'email' => 'required|email',
-            'password' => 'required|string|min:8|confirmed',
+            'token' => ['required', 'string'],
+            'email' => ['required', 'email'],
+            'password' => ['required', 'string', 'min:8', 'confirmed'],
         ]);
 
-        $record = DB::table('password_reset_tokens')
-            ->where('email', $validated['email'])
-            ->first();
+        $status = Password::broker()->reset(
+            [
+                'email' => strtolower(trim($validated['email'])),
+                'password' => $validated['password'],
+                'password_confirmation' => $request->input('password_confirmation'),
+                'token' => $validated['token'],
+            ],
+            function (User $user, string $password) {
+                $user->forceFill([
+                    'password' => Hash::make($password),
+                    'remember_token' => null,
+                    'auth_version' => ((int) $user->auth_version) + 1,
+                ])->save();
 
-        if (!$record) {
+                $user->tokens()->delete();
+            }
+        );
+
+        if ($status !== Password::PASSWORD_RESET) {
             return response()->json([
                 'success' => false,
-                'message' => 'Invalid or expired password reset request. Please request a new recovery link.',
+                'message' => 'Invalid or expired password reset token.',
             ], 400);
         }
-
-        if (!Hash::check($validated['token'], $record->token)) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Invalid reset token. Please request a new password recovery link.',
-            ], 400);
-        }
-
-        if (now()->diffInMinutes($record->created_at) > 60) {
-            DB::table('password_reset_tokens')->where('email', $validated['email'])->delete();
-            return response()->json([
-                'success' => false,
-                'message' => 'This password reset link has expired (60-minute limit). Please request a new one.',
-            ], 400);
-        }
-
-        $user = User::where('email', $validated['email'])->first();
-        if (!$user) {
-            return response()->json([
-                'success' => false,
-                'message' => 'User account not found.',
-            ], 404);
-        }
-
-        $user->password = Hash::make($validated['password']);
-        $user->remember_token = Str::random(60);
-        $user->save();
-
-        DB::table('password_reset_tokens')->where('email', $validated['email'])->delete();
 
         return response()->json([
             'success' => true,
-            'message' => 'Your password has been successfully reset! You can now sign in with your new password.',
+            'message' => 'Your password has been reset. You can now sign in with your new password.',
         ]);
     }
 
     // =========================================================================
-    // Cart Database Operations
+    // Cart Database Operations (SEC-07)
     // =========================================================================
 
     public function getCart(Request $request): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
+        /** @var User $user */
+        $user = $request->user();
 
         return response()->json([
             'success' => true,
@@ -677,11 +551,18 @@ class CustomerApiController extends Controller
 
     public function syncCart(Request $request): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
+        /** @var User $user */
+        $user = $request->user();
 
-        $items = $request->input('items', []);
-        $this->mergeCartItems($user, $items);
+        $validated = $request->validate([
+            'items' => ['required', 'array', 'max:20'],
+            'items.*.product_id' => ['required', 'integer', 'exists:products,id'],
+            'items.*.qty' => ['nullable', 'integer', 'min:1', 'max:10'],
+            'items.*.scale' => ['nullable', 'string', 'max:32'],
+            'items.*.variation_id' => ['nullable', 'integer'],
+        ]);
+
+        $this->mergeCartItems($user, $validated['items']);
 
         return response()->json([
             'success' => true,
@@ -692,23 +573,28 @@ class CustomerApiController extends Controller
 
     public function addToCart(Request $request): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
+        /** @var User $user */
+        $user = $request->user();
 
-        $request->validate([
-            'product_id' => 'required|exists:products,id',
-            'qty' => 'nullable|integer|min:1',
-            'scale' => 'nullable|string',
-            'variation_id' => 'nullable|integer',
+        $validated = $request->validate([
+            'product_id' => ['required', 'integer', 'exists:products,id'],
+            'qty' => ['nullable', 'integer', 'min:1', 'max:10'],
+            'scale' => ['nullable', 'string', 'max:32'],
+            'variation_id' => ['nullable', 'integer'],
         ]);
 
-        $productId = (int) $request->product_id;
-        $qty = (int) ($request->qty ?? 1);
-        $scale = $request->scale ?: null;
-        $variationId = $request->variation_id ?: null;
+        $product = Product::active()->findOrFail($validated['product_id']);
+        $variation = $this->resolveProductVariation(
+            $product,
+            $validated['variation_id'] ?? null,
+            $validated['scale'] ?? null
+        );
+
+        $qty = min(10, max(1, (int) ($validated['qty'] ?? 1)));
+        $scale = $variation ? $variation->scale : ($validated['scale'] ?? null);
 
         $existing = CartItem::where('user_id', $user->id)
-            ->where('product_id', $productId)
+            ->where('product_id', $product->id)
             ->where(function ($q) use ($scale) {
                 if ($scale) {
                     $q->where('scale', $scale);
@@ -719,15 +605,17 @@ class CustomerApiController extends Controller
             ->first();
 
         if ($existing) {
-            $existing->qty += $qty;
-            if ($variationId) $existing->variation_id = $variationId;
+            $existing->qty = min(10, $existing->qty + $qty);
+            if ($variation) {
+                $existing->variation_id = $variation->id;
+            }
             $existing->save();
         } else {
             CartItem::create([
                 'user_id' => $user->id,
-                'product_id' => $productId,
+                'product_id' => $product->id,
                 'scale' => $scale,
-                'variation_id' => $variationId,
+                'variation_id' => $variation?->id,
                 'qty' => $qty,
             ]);
         }
@@ -735,22 +623,22 @@ class CustomerApiController extends Controller
         return response()->json([
             'success' => true,
             'items' => $this->formatCartItems($user),
-            'message' => 'Added to shelf.',
+            'message' => 'Added to cart.',
         ]);
     }
 
     public function updateCartQty(Request $request, int $productId): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
+        /** @var User $user */
+        $user = $request->user();
 
-        $request->validate([
-            'qty' => 'required|integer',
-            'scale' => 'nullable|string',
+        $validated = $request->validate([
+            'qty' => ['required', 'integer', 'max:10'],
+            'scale' => ['nullable', 'string', 'max:32'],
         ]);
 
-        $qty = (int) $request->qty;
-        $scale = $request->scale ?: null;
+        $qty = (int) $validated['qty'];
+        $scale = $validated['scale'] ?? null;
 
         $itemQuery = CartItem::where('user_id', $user->id)
             ->where('product_id', $productId)
@@ -767,7 +655,7 @@ class CustomerApiController extends Controller
         } else {
             $item = $itemQuery->first();
             if ($item) {
-                $item->qty = $qty;
+                $item->qty = min(10, $qty);
                 $item->save();
             }
         }
@@ -780,9 +668,8 @@ class CustomerApiController extends Controller
 
     public function removeFromCart(Request $request, int $productId): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
-
+        /** @var User $user */
+        $user = $request->user();
         $scale = $request->input('scale') ?: null;
 
         CartItem::where('user_id', $user->id)
@@ -804,9 +691,8 @@ class CustomerApiController extends Controller
 
     public function clearCart(Request $request): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
-
+        /** @var User $user */
+        $user = $request->user();
         CartItem::where('user_id', $user->id)->delete();
 
         return response()->json(['success' => true, 'items' => []]);
@@ -818,11 +704,12 @@ class CustomerApiController extends Controller
 
     public function wishlist(Request $request): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
+        /** @var User $user */
+        $user = $request->user();
 
         $products = Product::whereHas('wishlist', fn ($q) => $q->where('user_id', $user->id))
             ->with(['series', 'primaryImage', 'images', 'variations'])
+            ->active()
             ->get();
 
         $ids = Wishlist::where('user_id', $user->id)->pluck('product_id')->toArray();
@@ -830,23 +717,22 @@ class CustomerApiController extends Controller
         return response()->json([
             'success' => true,
             'ids' => $ids,
-            'products' => $products,
+            'products' => ProductResource::collection($products),
         ]);
     }
 
     public function toggleWishlist(Request $request): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
+        /** @var User $user */
+        $user = $request->user();
+        $validated = $request->validate(['product_id' => ['required', 'integer', 'exists:products,id']]);
 
-        $request->validate(['product_id' => 'required|exists:products,id']);
-
-        $wish = Wishlist::where('user_id', $user->id)->where('product_id', $request->product_id)->first();
+        $wish = Wishlist::where('user_id', $user->id)->where('product_id', $validated['product_id'])->first();
         if ($wish) {
             $wish->delete();
             $added = false;
         } else {
-            Wishlist::create(['user_id' => $user->id, 'product_id' => $request->product_id]);
+            Wishlist::create(['user_id' => $user->id, 'product_id' => $validated['product_id']]);
             $added = true;
         }
 
@@ -861,131 +747,226 @@ class CustomerApiController extends Controller
 
     public function syncWishlist(Request $request): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
+        /** @var User $user */
+        $user = $request->user();
 
-        $productIds = $request->input('product_ids', []);
-        $this->mergeWishlistItems($user, $productIds);
+        $validated = $request->validate([
+            'product_ids' => ['required', 'array', 'max:100'],
+            'product_ids.*' => ['integer', 'exists:products,id'],
+        ]);
+
+        $this->mergeWishlistItems($user, $validated['product_ids']);
 
         $ids = Wishlist::where('user_id', $user->id)->pluck('product_id')->toArray();
-        $products = Product::whereIn('id', $ids)->with(['series', 'primaryImage', 'images'])->get();
+        $products = Product::whereIn('id', $ids)->with(['series', 'primaryImage', 'images', 'variations'])->active()->get();
 
         return response()->json([
             'success' => true,
             'ids' => $ids,
-            'products' => $products,
+            'products' => ProductResource::collection($products),
             'message' => 'Wishlist synchronized with database.',
         ]);
     }
 
     // =========================================================================
-    // Orders, Addresses, Profile & Reviews
+    // Orders, Invoice, Addresses, Profile & Reviews
     // =========================================================================
 
     public function orders(Request $request): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
+        /** @var User $user */
+        $user = $request->user();
 
         $orders = Order::with(['items', 'statusHistories'])
             ->where('user_id', $user->id)
             ->latest()
-            ->get();
+            ->paginate(20);
 
-        return response()->json(['success' => true, 'orders' => $orders]);
+        return response()->json([
+            'success' => true,
+            'orders' => OrderResource::collection($orders->items()),
+            'meta' => [
+                'current_page' => $orders->currentPage(),
+                'last_page' => $orders->lastPage(),
+                'total' => $orders->total(),
+            ],
+        ]);
     }
 
     public function order(Request $request, string $orderNumber): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
+        /** @var User $user */
+        $user = $request->user();
 
-        $order = Order::with(['items', 'statusHistories', 'coupon'])
+        $order = Order::with(['items', 'statusHistories'])
             ->where('order_number', $orderNumber)
             ->where('user_id', $user->id)
             ->firstOrFail();
 
-        return response()->json(['success' => true, 'order' => $order]);
+        return response()->json(['success' => true, 'order' => new OrderResource($order)]);
     }
 
     public function cancelOrder(Request $request, string $orderNumber): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
+        /** @var User $user */
+        $user = $request->user();
+
+        $validated = $request->validate([
+            'reason' => ['nullable', 'string', 'max:500'],
+        ]);
 
         $order = Order::where('order_number', $orderNumber)
             ->where('user_id', $user->id)
             ->firstOrFail();
 
-        $success = $this->orderService->cancelOrder($order, $user, $request->input('reason'));
+        $success = $this->orderService->cancelOrder($order, $user, $validated['reason'] ?? null);
 
         if ($success) {
-            return response()->json(['success' => true, 'message' => 'Order cancelled successfully.', 'order' => $order]);
+            return response()->json([
+                'success' => true,
+                'message' => 'Order cancelled successfully.',
+                'order' => new OrderResource($order->fresh(['items', 'statusHistories'])),
+            ]);
         }
 
         return response()->json(['success' => false, 'message' => 'Order cannot be cancelled in its current state.'], 400);
     }
 
+    public function invoice(Request $request, string $orderNumber): HttpResponse
+    {
+        /** @var User $user */
+        $user = $request->user();
+
+        $order = Order::with(['items', 'user'])
+            ->where('order_number', $orderNumber)
+            ->where('user_id', $user->id)
+            ->firstOrFail();
+
+        $pdf = Pdf::loadView('invoices.order', ['order' => $order]);
+
+        return $pdf->download("invoice-{$order->order_number}.pdf");
+    }
+
     public function updateProfile(Request $request): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
+        /** @var User $user */
+        $user = $request->user();
 
-        $request->validate([
-            'name' => 'required|string|max:255',
-            'email' => 'required|email|unique:users,email,' . $user->id,
+        $validated = $request->validate([
+            'name' => ['required', 'string', 'max:255'],
+            'email' => ['required', 'email', 'max:255', 'unique:users,email,' . $user->id],
             'phone' => ['nullable', 'string', 'max:20', 'regex:/^[\d\s+\-()]{7,20}$/'],
+            'current_password' => ['nullable', 'string'],
         ], [
             'phone.regex' => 'Phone number must contain only numbers and standard phone symbols (+, -, ()).',
         ]);
 
-        $user->update($request->only('name', 'email', 'phone'));
+        $newEmail = strtolower(trim($validated['email']));
+        $emailChanged = $newEmail !== strtolower($user->email);
 
-        return response()->json(['success' => true, 'user' => $user, 'message' => 'Profile updated successfully.']);
+        if ($emailChanged) {
+            if (empty($validated['current_password']) || !Hash::check($validated['current_password'], (string) $user->password)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Current password is required to change your email address.',
+                ], 422);
+            }
+
+            $oldEmail = $user->email;
+            $user->email = $newEmail;
+            $user->email_verified_at = null;
+            $user->pending_email = null;
+            $user->name = $validated['name'];
+            $user->phone = $validated['phone'] ?? null;
+            $user->save();
+
+            try {
+                Mail::raw(
+                    'Hello ' . e($user->name) . ", your ProtoKeyLabs account email was changed to {$newEmail}. If you did not authorize this, contact support immediately.",
+                    function ($m) use ($oldEmail) {
+                        $m->to($oldEmail)->subject('ProtoKeyLabs Security Notice: Email Updated');
+                    }
+                );
+                $user->sendEmailVerificationNotification();
+            } catch (\Throwable $e) {
+                Log::warning('Email change notification issue: ' . $e->getMessage());
+            }
+
+            return response()->json([
+                'success' => true,
+                'user' => $this->formatUser($user),
+                'message' => 'Profile updated. Please verify your new email address.',
+            ]);
+        }
+
+        $user->update([
+            'name' => $validated['name'],
+            'phone' => $validated['phone'] ?? null,
+        ]);
+
+        return response()->json([
+            'success' => true,
+            'user' => $this->formatUser($user),
+            'message' => 'Profile updated successfully.',
+        ]);
     }
 
     public function changePassword(Request $request): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
+        /** @var User $user */
+        $user = $request->user();
 
-        $request->validate([
-            'current_password' => 'required',
-            'password' => 'required|min:8',
+        $validated = $request->validate([
+            'current_password' => ['required', 'string'],
+            'password' => ['required', 'string', 'min:8', 'confirmed'],
         ]);
 
-        if (!Hash::check($request->current_password, $user->password)) {
+        if (!Hash::check($validated['current_password'], (string) $user->password)) {
             return response()->json(['success' => false, 'message' => 'Current password does not match.'], 422);
         }
 
-        $user->update(['password' => Hash::make($request->password)]);
+        $user->forceFill([
+            'password' => Hash::make($validated['password']),
+            'remember_token' => null,
+            'auth_version' => ((int) $user->auth_version) + 1,
+        ])->save();
+
+        $user->tokens()->delete();
+
+        if ($request->hasSession()) {
+            $request->session()->regenerate();
+            $request->session()->put('user_auth_version', $user->auth_version);
+        }
 
         return response()->json(['success' => true, 'message' => 'Password updated securely.']);
     }
 
     public function addresses(Request $request): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
+        /** @var User $user */
+        $user = $request->user();
 
-        return response()->json(['success' => true, 'addresses' => $user->addresses()->orderByDesc('is_default')->get()]);
+        return response()->json([
+            'success' => true,
+            'addresses' => $user->addresses()->orderByDesc('is_default')->get(),
+        ]);
     }
 
     public function storeAddress(Request $request): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
+        /** @var User $user */
+        $user = $request->user();
 
         $validated = $request->validate([
-            'name' => 'required|string|max:255',
+            'name' => ['required', 'string', 'max:255'],
             'phone' => ['required', 'string', 'max:20', 'regex:/^[\d\s+\-()]{7,20}$/'],
-            'address_line1' => 'required|string|max:255',
-            'address_line2' => 'nullable|string|max:255',
-            'city' => 'required|string|max:100',
-            'state' => 'required|string|max:100',
+            'address_line1' => ['required', 'string', 'max:255'],
+            'address_line2' => ['nullable', 'string', 'max:255'],
+            'city' => ['required', 'string', 'max:100'],
+            'state' => ['required', 'string', 'max:100'],
             'pincode' => ['required', 'string', 'max:20', 'regex:/^[0-9A-Za-z\s\-]{3,10}$/'],
-            'country' => 'nullable|string|max:100',
-            'is_default' => 'boolean',
+            'country' => ['nullable', 'string', 'max:100'],
+            'is_default' => ['boolean'],
         ]);
 
         if ($request->boolean('is_default')) {
@@ -999,9 +980,8 @@ class CustomerApiController extends Controller
 
     public function deleteAddress(Request $request, int $id): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
-
+        /** @var User $user */
+        $user = $request->user();
         $addr = Address::where('user_id', $user->id)->where('id', $id)->firstOrFail();
         $addr->delete();
 
@@ -1010,9 +990,8 @@ class CustomerApiController extends Controller
 
     public function setDefaultAddress(Request $request, int $id): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
-        if (!$user) return response()->json(['message' => 'Unauthorized'], 401);
-
+        /** @var User $user */
+        $user = $request->user();
         $user->addresses()->update(['is_default' => false]);
         $addr = Address::where('user_id', $user->id)->where('id', $id)->firstOrFail();
         $addr->update(['is_default' => true]);
@@ -1022,38 +1001,53 @@ class CustomerApiController extends Controller
 
     public function submitReview(Request $request, int $productId): JsonResponse
     {
-        $user = $this->resolveCustomer($request);
+        /** @var User $user */
+        $user = $request->user();
 
-        $request->validate([
-            'rating' => 'required|integer|min:1|max:5',
-            'title' => 'nullable|string|max:255',
-            'body' => 'required|string|min:3',
-            'author_name' => 'nullable|string|max:100',
+        if (!$user->hasVerifiedEmail()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Please verify your email address before submitting a review.',
+            ], 403);
+        }
+
+        Product::active()->findOrFail($productId);
+
+        $validated = $request->validate([
+            'rating' => ['required', 'integer', 'min:1', 'max:5'],
+            'title' => ['nullable', 'string', 'max:255'],
+            'body' => ['required', 'string', 'min:3', 'max:2000'],
         ]);
 
-        if (!$user) {
-            $authorName = $request->input('author_name', 'Verified Collector');
-            $user = User::firstOrCreate(
-                ['email' => $request->input('email', 'collector_' . Str::random(8) . '@protokeylab.com')],
-                ['name' => $authorName, 'password' => Hash::make(Str::random(16)), 'is_active' => true]
-            );
+        if (Review::where('user_id', $user->id)->where('product_id', $productId)->exists()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'You have already reviewed this product.',
+            ], 422);
         }
+
+        $deliveredOrder = Order::where('user_id', $user->id)
+            ->where('status', 'delivered')
+            ->whereHas('items', fn ($q) => $q->where('product_id', $productId))
+            ->latest()
+            ->first();
 
         $review = Review::create([
             'user_id' => $user->id,
             'product_id' => $productId,
-            'rating' => (int) $request->rating,
-            'title' => $request->title ?: 'Verified Collector Review',
-            'body' => $request->body,
-            'is_approved' => true,
+            'order_id' => $deliveredOrder?->id,
+            'rating' => (int) $validated['rating'],
+            'title' => $validated['title'] ?? null,
+            'body' => $validated['body'],
+            'is_approved' => false,
         ]);
 
-        $review->load('user');
+        $review->load('user:id,name,avatar');
 
         return response()->json([
             'success' => true,
-            'review' => $review,
-            'message' => 'Thank you for your feedback! Your review has been saved to studio records.',
+            'review' => new ReviewResource($review),
+            'message' => 'Thank you! Your review has been submitted for moderation.',
         ]);
     }
 
@@ -1061,20 +1055,69 @@ class CustomerApiController extends Controller
     // Helpers
     // =========================================================================
 
+    protected function startCustomerSession(Request $request, User $user): void
+    {
+        Auth::guard('web')->login($user);
+        if ($request->hasSession()) {
+            $request->session()->regenerate();
+            $request->session()->put('user_auth_version', (int) $user->auth_version);
+        }
+    }
+
+    protected function formatUser(User $user): array
+    {
+        return [
+            'id' => $user->id,
+            'name' => $user->name,
+            'email' => $user->email,
+            'phone' => $user->phone,
+            'avatar' => $user->avatar_url,
+            'email_verified' => $user->hasVerifiedEmail(),
+        ];
+    }
+
+    protected function resolveProductVariation(Product $product, ?int $variationId, ?string $scale)
+    {
+        if ($variationId !== null) {
+            $variation = $product->variations()->where('id', $variationId)->first();
+            if (!$variation) {
+                throw ValidationException::withMessages([
+                    'variation_id' => ['Selected variation does not belong to this product.'],
+                ]);
+            }
+            return $variation;
+        }
+
+        if ($scale !== null && $scale !== '') {
+            return $product->variations()->where('scale', $scale)->first();
+        }
+
+        return null;
+    }
+
     protected function mergeCartItems(User $user, array $items): void
     {
-        foreach ($items as $item) {
-            if (empty($item['product_id'])) continue;
-            $productId = (int) $item['product_id'];
-            $qty = max(1, (int) ($item['qty'] ?? 1));
+        foreach (array_slice($items, 0, 20) as $item) {
+            if (empty($item['product_id'])) {
+                continue;
+            }
+            $product = Product::active()->find((int) $item['product_id']);
+            if (!$product) {
+                continue;
+            }
+
+            $qty = min(10, max(1, (int) ($item['qty'] ?? 1)));
             $scale = !empty($item['scale']) ? (string) $item['scale'] : null;
             $variationId = !empty($item['variation_id']) ? (int) $item['variation_id'] : null;
 
+            $variation = $this->resolveProductVariation($product, $variationId, $scale);
+            $effectiveScale = $variation ? $variation->scale : $scale;
+
             $existing = CartItem::where('user_id', $user->id)
-                ->where('product_id', $productId)
-                ->where(function ($q) use ($scale) {
-                    if ($scale) {
-                        $q->where('scale', $scale);
+                ->where('product_id', $product->id)
+                ->where(function ($q) use ($effectiveScale) {
+                    if ($effectiveScale) {
+                        $q->where('scale', $effectiveScale);
                     } else {
                         $q->whereNull('scale')->orWhere('scale', '');
                     }
@@ -1082,15 +1125,17 @@ class CustomerApiController extends Controller
                 ->first();
 
             if ($existing) {
-                $existing->qty = max($existing->qty, $qty);
-                if ($variationId) $existing->variation_id = $variationId;
+                $existing->qty = min(10, max($existing->qty, $qty));
+                if ($variation) {
+                    $existing->variation_id = $variation->id;
+                }
                 $existing->save();
             } else {
                 CartItem::create([
                     'user_id' => $user->id,
-                    'product_id' => $productId,
-                    'scale' => $scale,
-                    'variation_id' => $variationId,
+                    'product_id' => $product->id,
+                    'scale' => $effectiveScale,
+                    'variation_id' => $variation?->id,
                     'qty' => $qty,
                 ]);
             }
@@ -1099,37 +1144,39 @@ class CustomerApiController extends Controller
 
     protected function mergeWishlistItems(User $user, array $productIds): void
     {
-        foreach ($productIds as $productId) {
-            if (empty($productId)) continue;
+        $validIds = Product::active()
+            ->whereIn('id', array_slice(array_map('intval', $productIds), 0, 100))
+            ->pluck('id');
+
+        foreach ($validIds as $productId) {
             Wishlist::firstOrCreate([
                 'user_id' => $user->id,
-                'product_id' => (int) $productId,
+                'product_id' => $productId,
             ]);
         }
     }
 
     protected function formatCartItems(User $user): array
     {
-        $cartItems = CartItem::with(['product.series', 'product.primaryImage', 'product.images', 'product.variations'])
+        $cartItems = CartItem::with(['product.series', 'product.primaryImage', 'product.images', 'product.variations', 'variation'])
             ->where('user_id', $user->id)
             ->get();
 
         return $cartItems->map(function ($item) {
             $product = $item->product;
-            if (!$product) return null;
+            if (!$product) {
+                return null;
+            }
 
-            $primaryImg = $product->primary_image_url
-                ?? $product->images->first()?->url
-                ?? 'https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?w=600&auto=format&fit=crop&q=80';
-
+            $primaryImg = $product->primaryImage?->url ?? $product->images->first()?->url;
             $price = (float) $product->price;
             $stockQty = (int) $product->stock_qty;
 
-            if ($item->variation_id && $item->variation) {
+            if ($item->variation_id && $item->variation && $item->variation->product_id === $product->id) {
                 $price = (float) $item->variation->price;
                 $stockQty = (int) $item->variation->stock_qty;
             } elseif ($item->scale) {
-                $var = $product->variations->where('scale', $item->scale)->first();
+                $var = $product->variations->firstWhere('scale', $item->scale);
                 if ($var) {
                     $price = (float) $var->price;
                     $stockQty = (int) $var->stock_qty;
@@ -1139,6 +1186,7 @@ class CustomerApiController extends Controller
             return [
                 'id' => $item->id,
                 'product_id' => $product->id,
+                'variation_id' => $item->variation_id,
                 'name' => $product->name,
                 'slug' => $product->slug,
                 'image' => $primaryImg,
@@ -1148,19 +1196,7 @@ class CustomerApiController extends Controller
                 'stock_qty' => $stockQty,
                 'series' => $product->series?->name ?? 'ProtoKeyLabs',
                 'scale' => $item->scale,
-                'variation_id' => $item->variation_id,
             ];
         })->filter()->values()->toArray();
-    }
-
-    protected function resolveCustomer(Request $request): ?User
-    {
-        $token = $request->bearerToken() ?? $request->header('X-Auth-Token');
-        if ($token) {
-            $user = User::where('remember_token', $token)->first();
-            if ($user && $user->is_active) return $user;
-        }
-
-        return $request->user();
     }
 }

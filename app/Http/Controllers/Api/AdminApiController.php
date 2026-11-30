@@ -3,99 +3,125 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\AdminCustomOrderUpdateRequest;
+use App\Http\Requests\AdminProductRequest;
+use App\Http\Requests\AdminReviewReplyRequest;
+use App\Http\Requests\AdminSettingsRequest;
+use App\Http\Requests\AdminTrackingRequest;
 use App\Models\AdminUser;
 use App\Models\Category;
 use App\Models\Coupon;
 use App\Models\CustomOrderRequest;
 use App\Models\Order;
+use App\Models\OrderItem;
 use App\Models\OrderStatusHistory;
 use App\Models\Product;
 use App\Models\ProductImage;
-use App\Models\ProductTag;
+use App\Models\ProductVariation;
 use App\Models\Review;
 use App\Models\Series;
-use App\Models\Setting;
 use App\Models\User;
+use App\Services\AuditService;
+use App\Services\CloudinaryService;
+use App\Services\GoogleAuthService;
+use App\Services\RazorpayPaymentService;
 use App\Services\SettingService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Str;
 
 class AdminApiController extends Controller
 {
     public function __construct(
         protected SettingService $settingService,
-        protected \App\Services\CloudinaryService $cloudinaryService
+        protected CloudinaryService $cloudinaryService,
+        protected RazorpayPaymentService $razorpayService,
+        protected GoogleAuthService $googleAuthService,
+        protected AuditService $auditService
     ) {}
 
     public function login(Request $request): JsonResponse
     {
-        $request->validate([
-            'email' => 'required|email',
-            'password' => 'required|string',
+        $validated = $request->validate([
+            'email' => ['required', 'email'],
+            'password' => ['required', 'string'],
         ]);
 
-        $admin = AdminUser::where('email', $request->email)->first();
+        $admin = AdminUser::where('email', strtolower(trim($validated['email'])))->first();
 
-        if (!$admin || !Hash::check($request->password, $admin->password)) {
+        if (!$admin || !Hash::check($validated['password'], (string) $admin->password)) {
+            $this->auditService->log(
+                action: 'admin.login.failed',
+                actorType: 'admin',
+                actorEmail: $validated['email'],
+                request: $request
+            );
+
             return response()->json([
                 'success' => false,
                 'message' => 'Invalid administrator credentials.',
             ], 401);
         }
 
-        $token = Str::random(60);
-        $admin->remember_token = $token;
-        $admin->save();
+        Auth::guard('admin')->login($admin);
+        if ($request->hasSession()) {
+            $request->session()->regenerate();
+            $request->session()->put('admin_auth_version', (int) $admin->auth_version);
+        }
+
+        $this->auditService->log(
+            action: 'admin.login.success',
+            actorType: 'admin',
+            actorId: $admin->id,
+            actorEmail: $admin->email,
+            request: $request
+        );
 
         return response()->json([
             'success' => true,
-            'admin' => [
-                'id' => $admin->id,
-                'name' => $admin->name,
-                'email' => $admin->email,
-                'avatar' => $admin->avatar ?? "https://ui-avatars.com/api/?name=Admin&background=E8A03A&color=0E0E12",
-                'is_super_admin' => (bool) $admin->is_super_admin,
-            ],
-            'token' => $token,
+            'admin' => $this->formatAdmin($admin),
             'message' => 'Administrator session initialized.',
         ]);
     }
 
     public function me(Request $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
+        /** @var AdminUser $admin */
+        $admin = $request->attributes->get('admin_user');
 
         return response()->json([
             'success' => true,
-            'admin' => [
-                'id' => $admin->id,
-                'name' => $admin->name,
-                'email' => $admin->email,
-                'avatar' => $admin->avatar ?? "https://ui-avatars.com/api/?name=Admin&background=E8A03A&color=0E0E12",
-                'is_super_admin' => (bool) $admin->is_super_admin,
-            ],
+            'admin' => $this->formatAdmin($admin),
         ]);
     }
 
     public function logout(Request $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if ($admin) {
-            $admin->remember_token = null;
-            $admin->save();
+        /** @var AdminUser $admin */
+        $admin = $request->attributes->get('admin_user');
+        $admin->tokens()->delete();
+
+        if ($request->hasSession()) {
+            Auth::guard('admin')->logout();
+            $request->session()->forget('admin_auth_version');
+            $request->session()->regenerateToken();
         }
+
+        $this->auditService->log(
+            action: 'admin.logout',
+            actorType: 'admin',
+            actorId: $admin->id,
+            actorEmail: $admin->email,
+            request: $request
+        );
+
         return response()->json(['success' => true]);
     }
 
-    public function stats(Request $request): JsonResponse
+    public function stats(): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         $totalRevenue = (float) Order::where('payment_status', 'paid')
             ->whereNotIn('status', ['cancelled', 'refunded'])
             ->sum('total');
@@ -126,381 +152,434 @@ class AdminApiController extends Controller
         ]);
     }
 
-    // Cloudinary Media Upload (Image & Video)
     public function uploadMedia(Request $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         $request->validate([
-            'file' => 'required|file|mimes:jpeg,png,jpg,gif,webp,mp4,webm,mov,ogg|max:102400', // 100MB max
-            'folder' => 'nullable|string',
+            'file' => ['required', 'file', 'mimes:jpeg,png,jpg,webp,mp4,webm,mov', 'max:51200'],
+            'folder' => ['nullable', 'string', 'in:' . implode(',', CloudinaryService::ALLOWED_FOLDERS)],
         ]);
 
-        $file = $request->file('file');
-        $folder = $request->input('folder', 'protokeylabs/products');
+        try {
+            $result = $this->cloudinaryService->uploadMedia(
+                $request->file('file'),
+                $request->input('folder', 'protokeylabs/products')
+            );
 
-        $result = $this->cloudinaryService->uploadMedia($file, $folder);
-
-        return response()->json($result);
+            return response()->json($result);
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+        } catch (\RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 503);
+        }
     }
 
     public function cloudinarySignature(Request $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
-        $params = $request->input('params', $request->all());
-        if (isset($params['params'])) {
-            $params = $params['params'];
+        $rawParams = $request->input('params', $request->all());
+        if (isset($rawParams['params']) && is_array($rawParams['params'])) {
+            $rawParams = $rawParams['params'];
         }
 
-        $sigData = $this->cloudinaryService->generateSignature($params);
+        $validated = validator(is_array($rawParams) ? $rawParams : [], [
+            'timestamp' => ['nullable', 'integer'],
+            'folder' => ['nullable', 'string', 'in:' . implode(',', CloudinaryService::ALLOWED_FOLDERS)],
+            'source' => ['nullable', 'string', 'max:32'],
+        ])->validate();
 
-        return response()->json([
-            'success' => true,
-            'signature' => $sigData['signature'],
-            'api_key' => $sigData['api_key'],
-            'cloud_name' => $sigData['cloud_name'],
-            'timestamp' => $sigData['timestamp'],
-        ]);
+        try {
+            $sigData = $this->cloudinaryService->generateSignature($validated);
+
+            return response()->json([
+                'success' => true,
+                'signature' => $sigData['signature'],
+                'api_key' => $sigData['api_key'],
+                'cloud_name' => $sigData['cloud_name'],
+                'timestamp' => $sigData['timestamp'],
+                'folder' => $sigData['folder'],
+                'allowed_formats' => $sigData['allowed_formats'],
+            ]);
+        } catch (\RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 503);
+        }
     }
 
-    // Products CRUD
     public function getProducts(Request $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
+        $perPage = min(48, max(1, (int) $request->input('per_page', 24)));
         $products = Product::with(['series', 'category', 'images', 'primaryImage', 'variations'])
             ->orderBy('sort_order')
             ->latest()
-            ->get();
+            ->paginate($perPage);
 
-        return response()->json(['success' => true, 'products' => $products]);
+        return response()->json([
+            'success' => true,
+            'products' => $products->items(),
+            'pagination' => [
+                'current_page' => $products->currentPage(),
+                'last_page' => $products->lastPage(),
+                'per_page' => $products->perPage(),
+                'total' => $products->total(),
+            ],
+        ]);
     }
 
-    public function storeProduct(Request $request): JsonResponse
+    public function storeProduct(AdminProductRequest $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
+        $validated = $request->validated();
 
-        $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'series_id' => 'nullable|exists:series,id',
-            'category_id' => 'nullable|exists:categories,id',
-            'price' => 'required|numeric',
-            'compare_price' => 'nullable|numeric',
-            'sku' => 'nullable|string|unique:products,sku',
-            'short_description' => 'required|string',
-            'description' => 'required|string',
-            'stock_qty' => 'required|integer|min:0',
-            'low_stock_threshold' => 'nullable|integer',
-            'weight_kg' => 'nullable|numeric',
-            'height_cm' => 'nullable|numeric',
-            'material' => 'nullable|string',
-            'is_active' => 'boolean',
-            'is_featured' => 'boolean',
-            'is_new_arrival' => 'boolean',
-            'images' => 'nullable|array',
-            'variations' => 'nullable|array',
-        ]);
+        $product = DB::transaction(function () use ($validated) {
+            $product = Product::create(collect($validated)->except(['images', 'variations'])->toArray());
 
-        $product = Product::create($validated);
-
-        // Save Media (Images & Videos)
-        if (!empty($validated['images'])) {
-            foreach ($validated['images'] as $idx => $img) {
-                $url = is_array($img) ? ($img['url'] ?? '') : $img;
-                $mediaType = is_array($img) ? ($img['media_type'] ?? (str_contains($url, '.mp4') || str_contains($url, '/video/') ? 'video' : 'image')) : 'image';
-                $thumbUrl = is_array($img) ? ($img['thumbnail_url'] ?? null) : null;
-                $isPrimary = is_array($img) ? ($img['is_primary'] ?? ($idx === 0)) : ($idx === 0);
-
-                if ($url) {
+            if (!empty($validated['images'])) {
+                foreach ($validated['images'] as $idx => $img) {
+                    $url = $img['url'] ?? '';
+                    if (!$url) {
+                        continue;
+                    }
                     ProductImage::create([
                         'product_id' => $product->id,
                         'url' => $url,
-                        'media_type' => $mediaType,
-                        'thumbnail_url' => $thumbUrl,
-                        'is_primary' => $isPrimary,
+                        'media_type' => $img['media_type'] ?? 'image',
+                        'thumbnail_url' => $img['thumbnail_url'] ?? null,
+                        'is_primary' => $img['is_primary'] ?? ($idx === 0),
                         'sort_order' => $idx,
                     ]);
                 }
             }
-        }
 
-        // Save Scale / Height Variations with Dynamic Pricing
-        if (!empty($validated['variations'])) {
-            foreach ($validated['variations'] as $idx => $v) {
-                \App\Models\ProductVariation::create([
+            if (!empty($validated['variations'])) {
+                foreach ($validated['variations'] as $idx => $v) {
+                    ProductVariation::create([
+                        'product_id' => $product->id,
+                        'scale' => $v['scale'],
+                        'scale_label' => $v['scale_label'] ?? ($v['scale'] . ' Scale'),
+                        'height_cm' => $v['height_cm'] ?? $product->height_cm,
+                        'price' => $v['price'],
+                        'compare_price' => $v['compare_price'] ?? null,
+                        'sku' => $v['sku'] ?? ($product->sku . '-' . $v['scale']),
+                        'stock_qty' => $v['stock_qty'],
+                        'is_default' => !empty($v['is_default']) || $idx === 0,
+                        'sort_order' => $idx,
+                    ]);
+                }
+            } else {
+                ProductVariation::create([
                     'product_id' => $product->id,
-                    'scale' => $v['scale'] ?? '1/6',
-                    'scale_label' => $v['scale_label'] ?? (($v['scale'] ?? '1/6') . ' Scale (' . ($v['height_cm'] ?? $product->height_cm) . ' cm)'),
-                    'height_cm' => $v['height_cm'] ?? $product->height_cm,
-                    'price' => $v['price'] ?? $product->price,
-                    'compare_price' => $v['compare_price'] ?? null,
-                    'sku' => $v['sku'] ?? ($product->sku . '-' . ($v['scale'] ?? $idx)),
-                    'stock_qty' => $v['stock_qty'] ?? $product->stock_qty,
-                    'is_default' => !empty($v['is_default']) || $idx === 0,
-                    'sort_order' => $idx,
+                    'scale' => '1/6',
+                    'scale_label' => '1/6 Scale Standard (' . ($product->height_cm ?? 26.0) . ' cm)',
+                    'height_cm' => $product->height_cm ?? 26.0,
+                    'price' => $product->price,
+                    'compare_price' => $product->compare_price,
+                    'sku' => $product->sku,
+                    'stock_qty' => $product->stock_qty,
+                    'is_default' => true,
+                    'sort_order' => 0,
                 ]);
             }
-        } else {
-            // Create a default variation matching base figure
-            \App\Models\ProductVariation::create([
-                'product_id' => $product->id,
-                'scale' => '1/6',
-                'scale_label' => '1/6 Scale Standard (' . ($product->height_cm ?? 26.0) . ' cm)',
-                'height_cm' => $product->height_cm ?? 26.0,
-                'price' => $product->price,
-                'compare_price' => $product->compare_price,
-                'sku' => $product->sku,
-                'stock_qty' => $product->stock_qty,
-                'is_default' => true,
-                'sort_order' => 0,
-            ]);
-        }
+
+            return $product;
+        });
 
         return response()->json([
             'success' => true,
             'product' => $product->load(['series', 'images', 'primaryImage', 'variations']),
-            'message' => 'Figure and scale variations created!',
+            'message' => 'Product created.',
         ]);
     }
 
-    public function updateProduct(Request $request, int $id): JsonResponse
+    public function updateProduct(AdminProductRequest $request, int $id): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         $product = Product::findOrFail($id);
+        $validated = $request->validated();
 
-        $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'series_id' => 'nullable|exists:series,id',
-            'category_id' => 'nullable|exists:categories,id',
-            'price' => 'required|numeric',
-            'compare_price' => 'nullable|numeric',
-            'sku' => 'nullable|string|unique:products,sku,' . $product->id,
-            'short_description' => 'required|string',
-            'description' => 'required|string',
-            'stock_qty' => 'required|integer|min:0',
-            'low_stock_threshold' => 'nullable|integer',
-            'weight_kg' => 'nullable|numeric',
-            'height_cm' => 'nullable|numeric',
-            'material' => 'nullable|string',
-            'is_active' => 'boolean',
-            'is_featured' => 'boolean',
-            'is_new_arrival' => 'boolean',
-            'images' => 'nullable|array',
-            'variations' => 'nullable|array',
-        ]);
+        DB::transaction(function () use ($product, $validated) {
+            $product->update(collect($validated)->except(['images', 'variations'])->toArray());
 
-        $product->update($validated);
-
-        // Update Media Images & Videos
-        if (isset($validated['images'])) {
-            $product->images()->delete();
-            foreach ($validated['images'] as $idx => $img) {
-                $url = is_array($img) ? ($img['url'] ?? '') : $img;
-                $mediaType = is_array($img) ? ($img['media_type'] ?? (str_contains($url, '.mp4') || str_contains($url, '/video/') ? 'video' : 'image')) : 'image';
-                $thumbUrl = is_array($img) ? ($img['thumbnail_url'] ?? null) : null;
-                $isPrimary = is_array($img) ? ($img['is_primary'] ?? ($idx === 0)) : ($idx === 0);
-
-                if ($url) {
+            if (array_key_exists('images', $validated)) {
+                $product->images()->delete();
+                foreach ($validated['images'] ?? [] as $idx => $img) {
+                    $url = $img['url'] ?? '';
+                    if (!$url) {
+                        continue;
+                    }
                     ProductImage::create([
                         'product_id' => $product->id,
                         'url' => $url,
-                        'media_type' => $mediaType,
-                        'thumbnail_url' => $thumbUrl,
-                        'is_primary' => $isPrimary,
+                        'media_type' => $img['media_type'] ?? 'image',
+                        'thumbnail_url' => $img['thumbnail_url'] ?? null,
+                        'is_primary' => $img['is_primary'] ?? ($idx === 0),
                         'sort_order' => $idx,
                     ]);
                 }
             }
-        }
 
-        // Update Variations
-        if (isset($validated['variations'])) {
-            $product->variations()->delete();
-            foreach ($validated['variations'] as $idx => $v) {
-                \App\Models\ProductVariation::create([
-                    'product_id' => $product->id,
-                    'scale' => $v['scale'] ?? '1/6',
-                    'scale_label' => $v['scale_label'] ?? (($v['scale'] ?? '1/6') . ' Scale (' . ($v['height_cm'] ?? $product->height_cm) . ' cm)'),
-                    'height_cm' => $v['height_cm'] ?? $product->height_cm,
-                    'price' => $v['price'] ?? $product->price,
-                    'compare_price' => $v['compare_price'] ?? null,
-                    'sku' => $v['sku'] ?? ($product->sku . '-' . ($v['scale'] ?? $idx)),
-                    'stock_qty' => $v['stock_qty'] ?? $product->stock_qty,
-                    'is_default' => !empty($v['is_default']) || $idx === 0,
-                    'sort_order' => $idx,
-                ]);
+            if (array_key_exists('variations', $validated)) {
+                $incomingIds = [];
+                foreach ($validated['variations'] ?? [] as $idx => $v) {
+                    $existing = !empty($v['id'])
+                        ? $product->variations()->where('id', (int) $v['id'])->first()
+                        : null;
+
+                    $attrs = [
+                        'scale' => $v['scale'],
+                        'scale_label' => $v['scale_label'] ?? ($v['scale'] . ' Scale'),
+                        'height_cm' => $v['height_cm'] ?? $product->height_cm,
+                        'price' => $v['price'],
+                        'compare_price' => $v['compare_price'] ?? null,
+                        'sku' => $v['sku'] ?? ($product->sku . '-' . $v['scale']),
+                        'stock_qty' => $v['stock_qty'],
+                        'is_default' => !empty($v['is_default']) || $idx === 0,
+                        'sort_order' => $idx,
+                    ];
+
+                    if ($existing) {
+                        $existing->update($attrs);
+                        $incomingIds[] = $existing->id;
+                    } else {
+                        $created = $product->variations()->create($attrs);
+                        $incomingIds[] = $created->id;
+                    }
+                }
+
+                // Only delete variations not referenced by any order_items
+                $toRemove = $product->variations()->whereNotIn('id', $incomingIds)->get();
+                foreach ($toRemove as $var) {
+                    $hasOrders = OrderItem::where('variation_id', $var->id)->exists();
+                    if ($hasOrders) {
+                        $var->update(['stock_qty' => 0, 'is_default' => false]);
+                    } else {
+                        $var->delete();
+                    }
+                }
             }
-        }
+        });
 
         return response()->json([
             'success' => true,
-            'product' => $product->load(['series', 'images', 'primaryImage', 'variations']),
-            'message' => 'Figure and scale variations updated!',
+            'product' => $product->fresh(['series', 'images', 'primaryImage', 'variations']),
+            'message' => 'Product updated.',
         ]);
     }
 
-    public function deleteProduct(Request $request, int $id): JsonResponse
+    public function deleteProduct(int $id): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         $product = Product::findOrFail($id);
         $product->delete();
 
-        return response()->json(['success' => true, 'message' => 'Figure archived.']);
+        return response()->json(['success' => true, 'message' => 'Product archived.']);
     }
 
-    // Orders CRUD
     public function getOrders(Request $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
+        $perPage = min(48, max(1, (int) $request->input('per_page', 24)));
+        $orders = Order::with(['items', 'statusHistories', 'user:id,name,email'])
+            ->latest()
+            ->paginate($perPage);
 
-        $orders = Order::with(['items', 'statusHistories', 'user'])->latest()->get();
-        return response()->json(['success' => true, 'orders' => $orders]);
+        return response()->json([
+            'success' => true,
+            'orders' => $orders->items(),
+            'pagination' => [
+                'current_page' => $orders->currentPage(),
+                'last_page' => $orders->lastPage(),
+                'per_page' => $orders->perPage(),
+                'total' => $orders->total(),
+            ],
+        ]);
     }
 
     public function updateOrderStatus(Request $request, int $id): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
+        /** @var AdminUser $admin */
+        $admin = $request->attributes->get('admin_user');
 
-        $request->validate([
-            'status' => 'required|in:pending,confirmed,processing,shipped,delivered,cancelled,refunded',
-            'note' => 'nullable|string',
+        $validated = $request->validate([
+            'status' => ['required', 'in:pending,confirmed,processing,shipped,delivered,cancelled,refunded'],
+            'note' => ['nullable', 'string', 'max:500'],
         ]);
 
         $order = Order::findOrFail($id);
         $fromStatus = $order->status;
-        $order->status = $request->status;
+        $order->status = $validated['status'];
 
-        if ($request->status === 'shipped' && !$order->shipped_at) $order->shipped_at = now();
-        if ($request->status === 'delivered' && !$order->delivered_at) $order->delivered_at = now();
-        if ($request->status === 'confirmed' && !$order->confirmed_at) $order->confirmed_at = now();
+        if ($validated['status'] === 'shipped' && !$order->shipped_at) {
+            $order->shipped_at = now();
+        }
+        if ($validated['status'] === 'delivered' && !$order->delivered_at) {
+            $order->delivered_at = now();
+        }
+        if ($validated['status'] === 'confirmed' && !$order->confirmed_at) {
+            $order->confirmed_at = now();
+        }
         $order->save();
 
         OrderStatusHistory::create([
             'order_id' => $order->id,
             'from_status' => $fromStatus,
-            'to_status' => $request->status,
-            'note' => $request->note ?? 'Status updated by Studio Administrator.',
+            'to_status' => $validated['status'],
+            'note' => $validated['note'] ?? 'Status updated by administrator.',
             'admin_user_id' => $admin->id,
         ]);
 
-        return response()->json(['success' => true, 'order' => $order->load(['items', 'statusHistories']), 'message' => 'Order status updated.']);
+        $this->auditService->log(
+            action: 'order.status.updated',
+            actorType: 'admin',
+            actorId: $admin->id,
+            actorEmail: $admin->email,
+            targetType: 'order',
+            targetId: $order->id,
+            metadata: ['from' => $fromStatus, 'to' => $validated['status']],
+            request: $request
+        );
+
+        return response()->json([
+            'success' => true,
+            'order' => $order->load(['items', 'statusHistories']),
+            'message' => 'Order status updated.',
+        ]);
     }
 
-    public function updateOrderTracking(Request $request, int $id): JsonResponse
+    public function updateOrderTracking(AdminTrackingRequest $request, int $id): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
-        $request->validate([
-            'shipping_carrier' => 'required|string',
-            'tracking_number' => 'required|string',
-            'tracking_url' => 'nullable|url',
-        ]);
-
+        $validated = $request->validated();
         $order = Order::findOrFail($id);
+
+        $fromStatus = $order->status;
+        $nextStatus = $order->status === 'pending' ? 'shipped' : $order->status;
+
         $order->update([
-            'shipping_carrier' => $request->shipping_carrier,
-            'tracking_number' => $request->tracking_number,
-            'tracking_url' => $request->tracking_url,
-            'status' => $order->status === 'pending' ? 'shipped' : $order->status,
+            'shipping_carrier' => $validated['shipping_carrier'],
+            'tracking_number' => $validated['tracking_number'],
+            'tracking_url' => $validated['tracking_url'] ?? null,
+            'status' => $nextStatus,
             'shipped_at' => $order->shipped_at ?? now(),
         ]);
+
+        if ($fromStatus !== $nextStatus) {
+            /** @var AdminUser $admin */
+            $admin = $request->attributes->get('admin_user');
+            OrderStatusHistory::create([
+                'order_id' => $order->id,
+                'from_status' => $fromStatus,
+                'to_status' => $nextStatus,
+                'note' => 'Tracking added: ' . $validated['shipping_carrier'] . ' #' . $validated['tracking_number'],
+                'admin_user_id' => $admin->id,
+            ]);
+        }
 
         return response()->json(['success' => true, 'order' => $order, 'message' => 'Carrier tracking saved.']);
     }
 
-    // Customers
     public function getCustomers(Request $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
+        $perPage = min(48, max(1, (int) $request->input('per_page', 24)));
         $customers = User::withCount('orders')
             ->with(['addresses'])
             ->latest()
-            ->get();
+            ->paginate($perPage);
 
-        return response()->json(['success' => true, 'customers' => $customers]);
+        return response()->json([
+            'success' => true,
+            'customers' => $customers->items(),
+            'pagination' => [
+                'current_page' => $customers->currentPage(),
+                'last_page' => $customers->lastPage(),
+                'per_page' => $customers->perPage(),
+                'total' => $customers->total(),
+            ],
+        ]);
     }
 
     public function toggleCustomerActive(Request $request, int $id): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
+        /** @var AdminUser $admin */
+        $admin = $request->attributes->get('admin_user');
 
         $user = User::findOrFail($id);
         $user->is_active = !$user->is_active;
+
+        if (!$user->is_active) {
+            $user->auth_version = ((int) $user->auth_version) + 1;
+            $user->remember_token = null;
+            $user->tokens()->delete();
+        }
         $user->save();
+
+        $this->auditService->log(
+            action: $user->is_active ? 'customer.activated' : 'customer.deactivated',
+            actorType: 'admin',
+            actorId: $admin->id,
+            actorEmail: $admin->email,
+            targetType: 'user',
+            targetId: $user->id,
+            request: $request
+        );
 
         return response()->json(['success' => true, 'is_active' => $user->is_active]);
     }
 
-    // Coupons
     public function getCoupons(Request $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
+        $perPage = min(48, max(1, (int) $request->input('per_page', 24)));
+        $coupons = Coupon::latest()->paginate($perPage);
 
-        $coupons = Coupon::latest()->get();
-        return response()->json(['success' => true, 'coupons' => $coupons]);
+        return response()->json([
+            'success' => true,
+            'coupons' => $coupons->items(),
+            'pagination' => [
+                'current_page' => $coupons->currentPage(),
+                'last_page' => $coupons->lastPage(),
+                'per_page' => $coupons->perPage(),
+                'total' => $coupons->total(),
+            ],
+        ]);
     }
 
     public function storeCoupon(Request $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         $validated = $request->validate([
-            'code' => 'required|string|unique:coupons,code',
-            'type' => 'required|in:percent,fixed',
-            'value' => 'required|numeric|min:1',
-            'min_order_value' => 'nullable|numeric',
-            'max_discount' => 'nullable|numeric',
-            'usage_limit' => 'nullable|integer',
-            'is_active' => 'boolean',
+            'code' => ['required', 'string', 'max:64', 'unique:coupons,code'],
+            'type' => ['required', 'in:percent,fixed'],
+            'value' => ['required', 'numeric', 'min:1', 'max:100000'],
+            'min_order_value' => ['nullable', 'numeric', 'min:0'],
+            'max_discount' => ['nullable', 'numeric', 'min:0'],
+            'usage_limit' => ['nullable', 'integer', 'min:1'],
+            'usage_limit_per_user' => ['nullable', 'integer', 'min:1'],
+            'is_active' => ['boolean'],
         ]);
 
         $validated['code'] = strtoupper(trim($validated['code']));
         $coupon = Coupon::create($validated);
 
-        return response()->json(['success' => true, 'coupon' => $coupon, 'message' => 'Coupon created!']);
+        return response()->json(['success' => true, 'coupon' => $coupon, 'message' => 'Coupon created.']);
     }
 
-    public function deleteCoupon(Request $request, int $id): JsonResponse
+    public function deleteCoupon(int $id): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         Coupon::findOrFail($id)->delete();
+
         return response()->json(['success' => true, 'message' => 'Coupon deleted.']);
     }
 
-    // Reviews
     public function getReviews(Request $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
+        $perPage = min(48, max(1, (int) $request->input('per_page', 24)));
+        $reviews = Review::with(['product:id,name,slug', 'user:id,name,avatar'])->latest()->paginate($perPage);
 
-        $reviews = Review::with(['product', 'user'])->latest()->get();
-        return response()->json(['success' => true, 'reviews' => $reviews]);
+        return response()->json([
+            'success' => true,
+            'reviews' => $reviews->items(),
+            'pagination' => [
+                'current_page' => $reviews->currentPage(),
+                'last_page' => $reviews->lastPage(),
+                'per_page' => $reviews->perPage(),
+                'total' => $reviews->total(),
+            ],
+        ]);
     }
 
-    public function toggleReviewApproved(Request $request, int $id): JsonResponse
+    public function toggleReviewApproved(int $id): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         $review = Review::findOrFail($id);
         $review->is_approved = !$review->is_approved;
         $review->save();
@@ -508,123 +587,107 @@ class AdminApiController extends Controller
         return response()->json(['success' => true, 'is_approved' => $review->is_approved]);
     }
 
-    public function replyReview(Request $request, int $id): JsonResponse
+    public function replyReview(AdminReviewReplyRequest $request, int $id): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
+        $validated = $request->validated();
         $review = Review::findOrFail($id);
-        $review->admin_reply = $request->input('admin_reply');
+        $review->admin_reply = $validated['admin_reply'];
         $review->admin_replied_at = now();
         $review->save();
 
         return response()->json(['success' => true, 'review' => $review, 'message' => 'Reply posted.']);
     }
 
-    public function deleteReview(Request $request, int $id): JsonResponse
+    public function deleteReview(int $id): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         Review::findOrFail($id)->delete();
+
         return response()->json(['success' => true, 'message' => 'Review deleted.']);
     }
 
-    // Custom Orders (Commissions)
     public function getCustomOrders(Request $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
+        $perPage = min(48, max(1, (int) $request->input('per_page', 24)));
+        $customOrders = CustomOrderRequest::latest()->paginate($perPage);
 
-        $customOrders = CustomOrderRequest::latest()->get();
-        return response()->json(['success' => true, 'customOrders' => $customOrders]);
+        return response()->json([
+            'success' => true,
+            'customOrders' => $customOrders->items(),
+            'pagination' => [
+                'current_page' => $customOrders->currentPage(),
+                'last_page' => $customOrders->lastPage(),
+                'per_page' => $customOrders->perPage(),
+                'total' => $customOrders->total(),
+            ],
+        ]);
     }
 
-    public function updateCustomOrder(Request $request, int $id): JsonResponse
+    public function updateCustomOrder(AdminCustomOrderUpdateRequest $request, int $id): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
+        $validated = $request->validated();
         $cor = CustomOrderRequest::findOrFail($id);
-        $cor->update($request->only('status', 'quoted_price', 'admin_notes'));
+        $cor->update($validated);
 
         return response()->json(['success' => true, 'customOrder' => $cor, 'message' => 'Commission updated.']);
     }
 
-    // Series & Categories
-    public function getSeries(Request $request): JsonResponse
+    public function getSeries(): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         $series = Series::withCount('products')->orderBy('sort_order')->get();
+
         return response()->json(['success' => true, 'series' => $series]);
     }
 
     public function storeSeries(Request $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'accent_color' => 'required|string',
-            'description' => 'nullable|string',
-            'is_active' => 'boolean',
+            'name' => ['required', 'string', 'max:255'],
+            'accent_color' => ['required', 'string', 'max:32'],
+            'description' => ['nullable', 'string', 'max:1000'],
+            'is_active' => ['boolean'],
         ]);
 
         $series = Series::create($validated);
-        return response()->json(['success' => true, 'series' => $series, 'message' => 'Series created!']);
+
+        return response()->json(['success' => true, 'series' => $series, 'message' => 'Series created.']);
     }
 
-    public function deleteSeries(Request $request, int $id): JsonResponse
+    public function deleteSeries(int $id): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         Series::findOrFail($id)->delete();
+
         return response()->json(['success' => true, 'message' => 'Series deleted.']);
     }
 
-    public function getCategories(Request $request): JsonResponse
+    public function getCategories(): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         $categories = Category::withCount('products')->orderBy('sort_order')->get();
+
         return response()->json(['success' => true, 'categories' => $categories]);
     }
 
     public function storeCategory(Request $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'description' => 'nullable|string',
-            'is_active' => 'boolean',
+            'name' => ['required', 'string', 'max:255'],
+            'description' => ['nullable', 'string', 'max:1000'],
+            'is_active' => ['boolean'],
         ]);
 
         $category = Category::create($validated);
-        return response()->json(['success' => true, 'category' => $category, 'message' => 'Category created!']);
+
+        return response()->json(['success' => true, 'category' => $category, 'message' => 'Category created.']);
     }
 
-    public function deleteCategory(Request $request, int $id): JsonResponse
+    public function deleteCategory(int $id): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         Category::findOrFail($id)->delete();
+
         return response()->json(['success' => true, 'message' => 'Category deleted.']);
     }
 
-    // Settings
-    public function getSettings(Request $request): JsonResponse
+    public function getSettings(): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
-
         $settings = [
             'store_name' => $this->settingService->get('store_name', 'ProtoKeyLabs'),
             'store_tagline' => $this->settingService->get('store_tagline', 'Handcrafted 3D Printed & Hand-Painted Anime Collectibles'),
@@ -635,46 +698,50 @@ class AdminApiController extends Controller
             'shipping_fee_express' => (float) $this->settingService->get('shipping_fee_express', 24.99),
             'cod_enabled' => (bool) $this->settingService->get('cod_enabled', true),
             'cod_charge' => (float) $this->settingService->get('cod_charge', 2.0),
-            'razorpay_key_id' => $this->settingService->get('razorpay_key_id', ''),
-            'razorpay_key_secret' => $this->settingService->get('razorpay_key_secret', ''),
-            'cloudinary_cloud_name' => $this->settingService->get('cloudinary_cloud_name', env('CLOUDINARY_CLOUD_NAME', '')),
-            'cloudinary_api_key' => $this->settingService->get('cloudinary_api_key', env('CLOUDINARY_API_KEY', '')),
-            'cloudinary_api_secret' => $this->settingService->get('cloudinary_api_secret', env('CLOUDINARY_API_SECRET', '')),
-            'cloudinary_upload_preset' => $this->settingService->get('cloudinary_upload_preset', env('CLOUDINARY_UPLOAD_PRESET', '')),
-            'instagram_url' => $this->settingService->get('instagram_url', 'https://instagram.com/protokeylabs'),
-            'etsy_url' => $this->settingService->get('etsy_url', 'https://etsy.com/shop/ProtoKeyLabs'),
-            'google_client_id' => $this->settingService->get('google_client_id', env('GOOGLE_CLIENT_ID', '')),
-            'google_client_secret' => $this->settingService->get('google_client_secret', env('GOOGLE_CLIENT_SECRET', '')),
+            'instagram_url' => $this->settingService->get('instagram_url', ''),
+            'etsy_url' => $this->settingService->get('etsy_url', ''),
+            'integrations' => [
+                'razorpay_configured' => $this->razorpayService->isConfigured(),
+                'razorpay_online_enabled' => $this->razorpayService->isOnlineEnabled(),
+                'razorpay_currency' => $this->razorpayService->getCurrency(),
+                'cloudinary_configured' => $this->cloudinaryService->isConfigured(),
+                'google_configured' => $this->googleAuthService->isConfigured(),
+            ],
         ];
 
         return response()->json(['success' => true, 'settings' => $settings]);
     }
 
-    public function updateSettings(Request $request): JsonResponse
+    public function updateSettings(AdminSettingsRequest $request): JsonResponse
     {
-        $admin = $this->resolveAdmin($request);
-        if (!$admin) return response()->json(['message' => 'Unauthorized admin'], 401);
+        /** @var AdminUser $admin */
+        $admin = $request->attributes->get('admin_user');
+        $validated = $request->validated();
 
-        foreach ($request->all() as $key => $val) {
-            if ($val === null) continue;
-            // Never overwrite secrets with placeholder asterisks
-            if (is_string($val) && (str_starts_with($val, '***') || $val === '**********')) {
-                continue;
-            }
+        foreach ($validated as $key => $val) {
             $this->settingService->set($key, is_string($val) ? trim($val) : $val, 'general', false);
         }
 
-        return response()->json(['success' => true, 'message' => 'Studio settings saved successfully.']);
+        $this->auditService->log(
+            action: 'settings.updated',
+            actorType: 'admin',
+            actorId: $admin->id,
+            actorEmail: $admin->email,
+            metadata: ['keys' => array_keys($validated)],
+            request: $request
+        );
+
+        return response()->json(['success' => true, 'message' => 'Settings saved successfully.']);
     }
 
-    protected function resolveAdmin(Request $request): ?AdminUser
+    protected function formatAdmin(AdminUser $admin): array
     {
-        $token = $request->bearerToken() ?? $request->header('X-Admin-Token');
-        if ($token) {
-            $admin = AdminUser::where('remember_token', $token)->first();
-            if ($admin) return $admin;
-        }
-
-        return null;
+        return [
+            'id' => $admin->id,
+            'name' => $admin->name,
+            'email' => $admin->email,
+            'avatar' => $admin->avatar,
+            'is_super_admin' => (bool) $admin->is_super_admin,
+        ];
     }
 }

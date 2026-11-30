@@ -156,10 +156,19 @@ class Product extends Model
         return (float) ($this->reviews()->avg('rating') ?? 5.0);
     }
 
-    public function getPrimaryImageUrlAttribute(): string
+    public function getPrimaryImageUrlAttribute(): ?string
     {
-        $img = $this->primaryImage ?? $this->images()->first();
-        return $img ? $img->url : 'https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?w=600&auto=format&fit=crop&q=80';
+        $img = $this->relationLoaded('primaryImage')
+            ? $this->getRelation('primaryImage')
+            : $this->primaryImage()->first();
+
+        if (!$img) {
+            $img = $this->relationLoaded('images')
+                ? $this->getRelation('images')->first()
+                : $this->images()->first();
+        }
+
+        return $img?->url;
     }
 
     public function getIsLowStockAttribute(): bool

@@ -3,51 +3,83 @@
 use App\Http\Controllers\Api\AdminApiController;
 use App\Http\Controllers\Api\CustomerApiController;
 use App\Http\Controllers\Api\StorefrontApiController;
+use App\Http\Controllers\RazorpayWebhookController;
 use Illuminate\Support\Facades\Route;
 
 /*
 |--------------------------------------------------------------------------
-| REST API Routes — ProtoKeyLabs Full-Stack API
+| REST API Routes — ProtoKeyLabs API
 |--------------------------------------------------------------------------
 */
 
 // Public Storefront Endpoints
-Route::get('/home', [StorefrontApiController::class, 'home']);
-Route::get('/products', [StorefrontApiController::class, 'products']);
-Route::get('/products/{slug}', [StorefrontApiController::class, 'product']);
-Route::get('/series', [StorefrontApiController::class, 'series']);
-Route::get('/categories', [StorefrontApiController::class, 'categories']);
-Route::post('/coupons/validate', [StorefrontApiController::class, 'validateCoupon']);
-Route::post('/checkout', [StorefrontApiController::class, 'checkout']);
-Route::post('/payment/verify', [StorefrontApiController::class, 'verifyPayment']);
-Route::post('/custom-orders', [StorefrontApiController::class, 'customOrder']);
-Route::post('/contact', [StorefrontApiController::class, 'contact']);
+Route::middleware('throttle:public-read')->group(function () {
+    Route::get('/home', [StorefrontApiController::class, 'home']);
+    Route::get('/products/{slug}', [StorefrontApiController::class, 'product']);
+    Route::get('/series', [StorefrontApiController::class, 'series']);
+    Route::get('/categories', [StorefrontApiController::class, 'categories']);
+});
+
+Route::get('/products', [StorefrontApiController::class, 'products'])
+    ->middleware('throttle:search');
+
+Route::post('/coupons/validate', [StorefrontApiController::class, 'validateCoupon'])
+    ->middleware('throttle:coupon');
+
+Route::middleware('throttle:checkout')->group(function () {
+    Route::post('/checkout', [StorefrontApiController::class, 'checkout']);
+    Route::post('/payment/verify', [StorefrontApiController::class, 'verifyPayment']);
+});
+
+Route::get('/orders/guest/{orderNumber}', [StorefrontApiController::class, 'guestOrder'])
+    ->middleware(['signed', 'throttle:public-read'])
+    ->name('api.orders.guest');
+
+Route::middleware('throttle:forms')->group(function () {
+    Route::post('/custom-orders', [StorefrontApiController::class, 'customOrder']);
+    Route::post('/contact', [StorefrontApiController::class, 'contact']);
+});
+
+// Razorpay Webhook (signature verified inside controller)
+Route::post('/webhooks/razorpay', [RazorpayWebhookController::class, 'handle'])
+    ->middleware('throttle:webhook')
+    ->name('api.webhook.razorpay');
 
 // Customer Auth & Account Endpoints
 Route::prefix('auth')->group(function () {
-    Route::post('/register', [CustomerApiController::class, 'register']);
-    Route::post('/login', [CustomerApiController::class, 'login']);
-    Route::post('/logout', [CustomerApiController::class, 'logout']);
-    Route::get('/me', [CustomerApiController::class, 'me']);
+    Route::post('/register', [CustomerApiController::class, 'register'])->middleware('throttle:register');
+    Route::post('/login', [CustomerApiController::class, 'login'])->middleware('throttle:login');
+
+    Route::post('/forgot-password', [CustomerApiController::class, 'forgotPassword'])->middleware('throttle:password');
+    Route::post('/reset-password', [CustomerApiController::class, 'resetPassword'])->middleware('throttle:password');
+
+    Route::get('/email/verify/{id}/{hash}', [CustomerApiController::class, 'verifyEmail'])
+        ->middleware(['signed', 'throttle:account'])
+        ->name('verification.verify');
+
+    Route::middleware(['customer.auth', 'throttle:account'])->group(function () {
+        Route::post('/logout', [CustomerApiController::class, 'logout']);
+        Route::get('/me', [CustomerApiController::class, 'me']);
+        Route::post('/email/verification-notification', [CustomerApiController::class, 'resendVerificationEmail']);
+    });
 
     // Google OAuth Endpoints
-    Route::get('/google/url', [CustomerApiController::class, 'getGoogleAuthUrl']);
-    Route::get('/google/redirect', [CustomerApiController::class, 'googleRedirect']);
-    Route::get('/google/callback', [CustomerApiController::class, 'googleCallback']);
-    Route::post('/google', [CustomerApiController::class, 'googleVerify']);
-    Route::get('/google', [CustomerApiController::class, 'googleRedirect']);
-
-    // Password Reset Endpoints
-    Route::post('/forgot-password', [CustomerApiController::class, 'forgotPassword']);
-    Route::post('/reset-password', [CustomerApiController::class, 'resetPassword']);
+    Route::middleware('throttle:login')->group(function () {
+        Route::get('/google/url', [CustomerApiController::class, 'getGoogleAuthUrl']);
+        Route::get('/google/redirect', [CustomerApiController::class, 'googleRedirect']);
+        Route::get('/google/callback', [CustomerApiController::class, 'googleCallback']);
+        Route::post('/google/exchange', [CustomerApiController::class, 'exchangeGoogleCode']);
+        Route::post('/google', [CustomerApiController::class, 'googleVerify']);
+        Route::get('/google', [CustomerApiController::class, 'googleRedirect']);
+    });
 });
 
-Route::prefix('account')->group(function () {
+Route::middleware(['customer.auth', 'throttle:account'])->prefix('account')->group(function () {
     Route::get('/orders', [CustomerApiController::class, 'orders']);
     Route::get('/orders/{orderNumber}', [CustomerApiController::class, 'order']);
     Route::post('/orders/{orderNumber}/cancel', [CustomerApiController::class, 'cancelOrder']);
+    Route::get('/orders/{orderNumber}/invoice', [CustomerApiController::class, 'invoice']);
 
-    // Cart Database Sync & Mutations
     Route::get('/cart', [CustomerApiController::class, 'getCart']);
     Route::post('/cart/sync', [CustomerApiController::class, 'syncCart']);
     Route::post('/cart/add', [CustomerApiController::class, 'addToCart']);
@@ -55,7 +87,6 @@ Route::prefix('account')->group(function () {
     Route::delete('/cart/{id}', [CustomerApiController::class, 'removeFromCart']);
     Route::delete('/cart', [CustomerApiController::class, 'clearCart']);
 
-    // Wishlist
     Route::get('/wishlist', [CustomerApiController::class, 'wishlist']);
     Route::post('/wishlist/toggle', [CustomerApiController::class, 'toggleWishlist']);
     Route::post('/wishlist/sync', [CustomerApiController::class, 'syncWishlist']);
@@ -69,58 +100,54 @@ Route::prefix('account')->group(function () {
     Route::patch('/addresses/{id}/default', [CustomerApiController::class, 'setDefaultAddress']);
 });
 
-Route::post('/products/{productId}/reviews', [CustomerApiController::class, 'submitReview']);
+Route::post('/products/{productId}/reviews', [CustomerApiController::class, 'submitReview'])
+    ->middleware(['customer.auth', 'throttle:review']);
 
 // React Admin Panel Endpoints
 Route::prefix('admin')->group(function () {
-    Route::post('/auth/login', [AdminApiController::class, 'login']);
-    Route::get('/auth/me', [AdminApiController::class, 'me']);
-    Route::post('/auth/logout', [AdminApiController::class, 'logout']);
+    Route::post('/auth/login', [AdminApiController::class, 'login'])->middleware('throttle:admin-login');
 
-    Route::get('/stats', [AdminApiController::class, 'stats']);
-    Route::post('/media/upload', [AdminApiController::class, 'uploadMedia']);
-    Route::post('/media/cloudinary-signature', [AdminApiController::class, 'cloudinarySignature']);
+    Route::middleware(['admin.auth', 'throttle:admin'])->group(function () {
+        Route::get('/auth/me', [AdminApiController::class, 'me']);
+        Route::post('/auth/logout', [AdminApiController::class, 'logout']);
 
-    // Products CRUD
-    Route::get('/products', [AdminApiController::class, 'getProducts']);
-    Route::post('/products', [AdminApiController::class, 'storeProduct']);
-    Route::put('/products/{id}', [AdminApiController::class, 'updateProduct']);
-    Route::delete('/products/{id}', [AdminApiController::class, 'deleteProduct']);
+        Route::get('/stats', [AdminApiController::class, 'stats']);
+        Route::post('/media/upload', [AdminApiController::class, 'uploadMedia']);
+        Route::post('/media/cloudinary-signature', [AdminApiController::class, 'cloudinarySignature']);
 
-    // Orders Management
-    Route::get('/orders', [AdminApiController::class, 'getOrders']);
-    Route::put('/orders/{id}/status', [AdminApiController::class, 'updateOrderStatus']);
-    Route::put('/orders/{id}/tracking', [AdminApiController::class, 'updateOrderTracking']);
+        Route::get('/products', [AdminApiController::class, 'getProducts']);
+        Route::post('/products', [AdminApiController::class, 'storeProduct']);
+        Route::put('/products/{id}', [AdminApiController::class, 'updateProduct']);
+        Route::delete('/products/{id}', [AdminApiController::class, 'deleteProduct']);
 
-    // Customers
-    Route::get('/customers', [AdminApiController::class, 'getCustomers']);
-    Route::patch('/customers/{id}/toggle-active', [AdminApiController::class, 'toggleCustomerActive']);
+        Route::get('/orders', [AdminApiController::class, 'getOrders']);
+        Route::put('/orders/{id}/status', [AdminApiController::class, 'updateOrderStatus']);
+        Route::put('/orders/{id}/tracking', [AdminApiController::class, 'updateOrderTracking']);
 
-    // Coupons
-    Route::get('/coupons', [AdminApiController::class, 'getCoupons']);
-    Route::post('/coupons', [AdminApiController::class, 'storeCoupon']);
-    Route::delete('/coupons/{id}', [AdminApiController::class, 'deleteCoupon']);
+        Route::get('/customers', [AdminApiController::class, 'getCustomers']);
+        Route::patch('/customers/{id}/toggle-active', [AdminApiController::class, 'toggleCustomerActive']);
 
-    // Reviews Moderation
-    Route::get('/reviews', [AdminApiController::class, 'getReviews']);
-    Route::patch('/reviews/{id}/toggle-approved', [AdminApiController::class, 'toggleReviewApproved']);
-    Route::post('/reviews/{id}/reply', [AdminApiController::class, 'replyReview']);
-    Route::delete('/reviews/{id}', [AdminApiController::class, 'deleteReview']);
+        Route::get('/coupons', [AdminApiController::class, 'getCoupons']);
+        Route::post('/coupons', [AdminApiController::class, 'storeCoupon']);
+        Route::delete('/coupons/{id}', [AdminApiController::class, 'deleteCoupon']);
 
-    // Custom Commissions
-    Route::get('/custom-orders', [AdminApiController::class, 'getCustomOrders']);
-    Route::put('/custom-orders/{id}', [AdminApiController::class, 'updateCustomOrder']);
+        Route::get('/reviews', [AdminApiController::class, 'getReviews']);
+        Route::patch('/reviews/{id}/toggle-approved', [AdminApiController::class, 'toggleReviewApproved']);
+        Route::post('/reviews/{id}/reply', [AdminApiController::class, 'replyReview']);
+        Route::delete('/reviews/{id}', [AdminApiController::class, 'deleteReview']);
 
-    // Series & Categories
-    Route::get('/series', [AdminApiController::class, 'getSeries']);
-    Route::post('/series', [AdminApiController::class, 'storeSeries']);
-    Route::delete('/series/{id}', [AdminApiController::class, 'deleteSeries']);
+        Route::get('/custom-orders', [AdminApiController::class, 'getCustomOrders']);
+        Route::put('/custom-orders/{id}', [AdminApiController::class, 'updateCustomOrder']);
 
-    Route::get('/categories', [AdminApiController::class, 'getCategories']);
-    Route::post('/categories', [AdminApiController::class, 'storeCategory']);
-    Route::delete('/categories/{id}', [AdminApiController::class, 'deleteCategory']);
+        Route::get('/series', [AdminApiController::class, 'getSeries']);
+        Route::post('/series', [AdminApiController::class, 'storeSeries']);
+        Route::delete('/series/{id}', [AdminApiController::class, 'deleteSeries']);
 
-    // Settings
-    Route::get('/settings', [AdminApiController::class, 'getSettings']);
-    Route::post('/settings', [AdminApiController::class, 'updateSettings']);
+        Route::get('/categories', [AdminApiController::class, 'getCategories']);
+        Route::post('/categories', [AdminApiController::class, 'storeCategory']);
+        Route::delete('/categories/{id}', [AdminApiController::class, 'deleteCategory']);
+
+        Route::get('/settings', [AdminApiController::class, 'getSettings']);
+        Route::post('/settings', [AdminApiController::class, 'updateSettings']);
+    });
 });

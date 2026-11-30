@@ -9,20 +9,34 @@ class RazorpayPaymentService
 {
     protected ?Api $api = null;
     protected ?string $key = null;
+    protected ?string $secret = null;
+    protected ?string $webhookSecret = null;
+    protected string $currency = 'INR';
+    protected bool $onlineEnabled = false;
 
-    public function __construct(protected ?SettingService $settingService = null)
+    public function __construct(?Api $api = null)
     {
-        $settingService = $this->settingService ?? app(SettingService::class);
-        $this->key = $settingService->get('razorpay_key_id') ?: config('services.razorpay.key', env('RAZORPAY_KEY_ID'));
-        $secret = $settingService->get('razorpay_key_secret') ?: config('services.razorpay.secret', env('RAZORPAY_KEY_SECRET'));
+        $this->key = config('services.razorpay.key') ?: null;
+        $this->secret = config('services.razorpay.secret') ?: null;
+        $this->webhookSecret = config('services.razorpay.webhook_secret') ?: null;
+        $this->currency = strtoupper((string) config('services.razorpay.currency', 'INR'));
+        $this->onlineEnabled = (bool) config('services.razorpay.online_enabled', false);
 
-        if ($this->key && $secret) {
-            try {
-                $this->api = new Api($this->key, $secret);
-            } catch (\Exception $e) {
-                // Fallback gracefully
-            }
+        if ($api !== null) {
+            $this->api = $api;
+        } elseif ($this->key && $this->secret) {
+            $this->api = new Api($this->key, $this->secret);
         }
+    }
+
+    public function isConfigured(): bool
+    {
+        return !empty($this->key) && !empty($this->secret) && $this->api !== null;
+    }
+
+    public function isOnlineEnabled(): bool
+    {
+        return $this->onlineEnabled && $this->isConfigured();
     }
 
     public function getKeyId(): ?string
@@ -30,61 +44,97 @@ class RazorpayPaymentService
         return $this->key;
     }
 
-    public function createRazorpayOrder(float $amount, string $receipt, string $currency = 'INR'): ?string
+    public function getCurrency(): string
     {
-        if (!$this->api) {
-            return 'order_simulated_' . bin2hex(random_bytes(6));
+        return $this->currency;
+    }
+
+    public function createRazorpayOrder(float $amount, string $receipt, ?string $currency = null): string
+    {
+        if (!$this->isOnlineEnabled()) {
+            throw new \RuntimeException('Online payment gateway is disabled or not configured.');
         }
 
-        try {
-            $orderData = [
-                'receipt'         => $receipt,
-                'amount'          => (int) round($amount * 100), // Amount in paise
-                'currency'        => $currency,
-                'payment_capture' => 1,
-            ];
+        $orderCurrency = strtoupper($currency ?: $this->currency);
+        $razorpayOrder = $this->api->order->create([
+            'receipt' => $receipt,
+            'amount' => (int) round($amount * 100),
+            'currency' => $orderCurrency,
+            'payment_capture' => 1,
+        ]);
 
-            $razorpayOrder = $this->api->order->create($orderData);
-            return $razorpayOrder['id'];
-        } catch (\Exception $e) {
-            return 'order_fallback_' . bin2hex(random_bytes(6));
+        if (empty($razorpayOrder['id'])) {
+            throw new \RuntimeException('Payment gateway did not return an order ID.');
         }
+
+        return (string) $razorpayOrder['id'];
     }
 
     public function verifyPaymentSignature(string $razorpayOrderId, string $razorpayPaymentId, string $signature): bool
     {
-        if (!$this->api) {
-            return true; // Mock mode if api not initialized
+        if (!$this->isConfigured()) {
+            return false;
         }
 
         try {
-            $attributes = [
+            $this->api->utility->verifyPaymentSignature([
                 'razorpay_order_id' => $razorpayOrderId,
                 'razorpay_payment_id' => $razorpayPaymentId,
                 'razorpay_signature' => $signature,
-            ];
+            ]);
 
-            $this->api->utility->verifyPaymentSignature($attributes);
             return true;
-        } catch (SignatureVerificationError $e) {
-            return false;
-        } catch (\Exception $e) {
+        } catch (SignatureVerificationError|\Throwable $e) {
             return false;
         }
     }
 
-    public function refundPayment(string $paymentId, float $amount): bool
+    public function fetchPayment(string $paymentId): ?array
     {
-        if (!$this->api) {
-            return true;
+        if (!$this->isConfigured()) {
+            return null;
         }
 
         try {
             $payment = $this->api->payment->fetch($paymentId);
-            $payment->refund(['amount' => (int) round($amount * 100)]);
-            return true;
-        } catch (\Exception $e) {
+
+            return [
+                'id' => $payment['id'] ?? null,
+                'order_id' => $payment['order_id'] ?? null,
+                'amount' => isset($payment['amount']) ? (int) $payment['amount'] : null,
+                'currency' => isset($payment['currency']) ? strtoupper((string) $payment['currency']) : null,
+                'status' => $payment['status'] ?? null,
+                'captured' => (bool) ($payment['captured'] ?? false),
+            ];
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    public function verifyWebhookSignature(string $rawBody, ?string $signature): bool
+    {
+        if (empty($this->webhookSecret) || empty($signature)) {
             return false;
+        }
+
+        $expected = hash_hmac('sha256', $rawBody, $this->webhookSecret);
+
+        return hash_equals($expected, $signature);
+    }
+
+    public function refundPayment(string $paymentId, float $amount): ?string
+    {
+        if (!$this->isConfigured()) {
+            return null;
+        }
+
+        try {
+            $payment = $this->api->payment->fetch($paymentId);
+            $refund = $payment->refund(['amount' => (int) round($amount * 100)]);
+
+            return !empty($refund['id']) ? (string) $refund['id'] : null;
+        } catch (\Throwable $e) {
+            return null;
         }
     }
 }

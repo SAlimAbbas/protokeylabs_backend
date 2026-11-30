@@ -8,17 +8,49 @@ use Illuminate\Support\Facades\Crypt;
 
 class SettingService
 {
+    public const ALLOWED_KEYS = [
+        'store_name',
+        'store_tagline',
+        'support_email',
+        'studio_origin',
+        'free_shipping_threshold',
+        'shipping_fee_standard',
+        'shipping_fee_express',
+        'cod_enabled',
+        'cod_charge',
+        'instagram_url',
+        'etsy_url',
+    ];
+
+    public const SECRET_KEYS = [
+        'razorpay_key_id',
+        'razorpay_key_secret',
+        'razorpay_webhook_secret',
+        'cloudinary_cloud_name',
+        'cloudinary_api_key',
+        'cloudinary_api_secret',
+        'cloudinary_upload_preset',
+        'google_client_id',
+        'google_client_secret',
+    ];
+
     public function get(string $key, mixed $default = null): mixed
     {
+        if (in_array($key, self::SECRET_KEYS, true)) {
+            return $default;
+        }
+
         $setting = Setting::where('key', $key)->first();
-        if (!$setting) return $default;
+        if (!$setting) {
+            return $default;
+        }
 
         $val = $setting->value;
         if ($setting->is_encrypted || (is_string($val) && str_starts_with($val, 'eyJpdiI'))) {
             try {
                 return Crypt::decryptString($val);
             } catch (\Throwable $e) {
-                return $val;
+                return $default;
             }
         }
 
@@ -27,9 +59,13 @@ class SettingService
 
     public function set(string $key, mixed $value, string $group = 'general', bool $isEncrypted = false): void
     {
+        if (!in_array($key, self::ALLOWED_KEYS, true)) {
+            throw new \InvalidArgumentException("Setting key [{$key}] is not editable via database settings.");
+        }
+
         Setting::updateOrCreate(
             ['key' => $key],
-            ['value' => $value, 'group' => $group, 'is_encrypted' => false]
+            ['value' => $value, 'group' => $group, 'is_encrypted' => $isEncrypted]
         );
         Cache::forget("setting.{$key}");
         Cache::forget("settings.group.{$group}");
@@ -40,13 +76,10 @@ class SettingService
         $settings = Setting::where('group', $group)->get();
         $res = [];
         foreach ($settings as $s) {
-            $val = $s->value;
-            if ($s->is_encrypted || (is_string($val) && str_starts_with($val, 'eyJpdiI'))) {
-                try {
-                    $val = Crypt::decryptString($val);
-                } catch (\Throwable $e) {}
+            if (in_array($s->key, self::SECRET_KEYS, true)) {
+                continue;
             }
-            $res[$s->key] = $val;
+            $res[$s->key] = $s->value;
         }
         return $res;
     }

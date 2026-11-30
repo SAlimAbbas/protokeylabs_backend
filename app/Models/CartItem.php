@@ -36,6 +36,11 @@ class CartItem extends Model
         return $this->belongsTo(Product::class);
     }
 
+    public function variation(): BelongsTo
+    {
+        return $this->belongsTo(ProductVariation::class, 'variation_id');
+    }
+
     public function getSubtotalAttribute(): float
     {
         return (float) ($this->product->price * $this->qty);

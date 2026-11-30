@@ -3,26 +3,40 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\CheckoutRequest;
+use App\Http\Requests\ContactRequest;
+use App\Http\Requests\CustomOrderRequestForm;
+use App\Http\Resources\CategoryResource;
+use App\Http\Resources\OrderResource;
+use App\Http\Resources\ProductResource;
+use App\Http\Resources\SeriesResource;
 use App\Models\Category;
+use App\Models\ContactMessage;
 use App\Models\CustomOrderRequest;
+use App\Models\Order;
+use App\Models\OrderStatusHistory;
 use App\Models\Product;
 use App\Models\Series;
-use App\Services\CartService;
+use App\Models\User;
 use App\Services\CouponService;
+use App\Services\GoogleAuthService;
 use App\Services\OrderService;
 use App\Services\RazorpayPaymentService;
 use App\Services\SettingService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\URL;
 
 class StorefrontApiController extends Controller
 {
     public function __construct(
-        protected CartService $cartService,
         protected CouponService $couponService,
         protected OrderService $orderService,
         protected RazorpayPaymentService $razorpayService,
-        protected SettingService $settingService
+        protected SettingService $settingService,
+        protected GoogleAuthService $googleAuthService
     ) {}
 
     public function home(): JsonResponse
@@ -31,9 +45,10 @@ class StorefrontApiController extends Controller
             ->active()
             ->orderByDesc('is_featured')
             ->orderBy('sort_order')
+            ->take(12)
             ->get();
 
-        $heroProduct = $featuredProducts->where('is_featured', true)->first() ?? $featuredProducts->first() ?? Product::with(['series', 'primaryImage', 'images', 'variations'])->active()->first();
+        $heroProduct = $featuredProducts->firstWhere('is_featured', true) ?? $featuredProducts->first();
 
         $seriesList = Series::withCount(['products' => fn ($q) => $q->active()])
             ->where('is_active', true)
@@ -42,13 +57,16 @@ class StorefrontApiController extends Controller
 
         return response()->json([
             'success' => true,
-            'heroProduct' => $heroProduct,
-            'featuredProducts' => $featuredProducts,
-            'seriesList' => $seriesList,
+            'heroProduct' => $heroProduct ? new ProductResource($heroProduct) : null,
+            'featuredProducts' => ProductResource::collection($featuredProducts),
+            'seriesList' => SeriesResource::collection($seriesList),
             'settings' => [
                 'free_shipping_threshold' => (float) $this->settingService->get('free_shipping_threshold', 75.0),
+                'cod_enabled' => (bool) $this->settingService->get('cod_enabled', true),
+                'online_payment_enabled' => $this->razorpayService->isOnlineEnabled(),
+                'currency' => $this->razorpayService->getCurrency(),
                 'store_name' => $this->settingService->get('store_name', 'ProtoKeyLabs'),
-                'google_client_id' => $this->settingService->get('google_client_id', env('GOOGLE_CLIENT_ID', '')),
+                'google_configured' => $this->googleAuthService->isConfigured(),
             ],
         ]);
     }
@@ -57,49 +75,51 @@ class StorefrontApiController extends Controller
     {
         $query = Product::with(['series', 'primaryImage', 'images', 'tags', 'variations'])->active();
 
-        // Multi-field fuzzy search query (search, q, query)
-        $search = $request->input('q') ?? $request->input('search') ?? $request->input('query');
-        if (!empty($search)) {
-            $query->where(function ($q) use ($search) {
-                $q->where('name', 'like', "%{$search}%")
-                  ->orWhere('short_description', 'like', "%{$search}%")
-                  ->orWhere('description', 'like', "%{$search}%")
-                  ->orWhereHas('series', fn ($sq) => $sq->where('name', 'like', "%{$search}%")->orWhere('slug', 'like', "%{$search}%"))
-                  ->orWhereHas('tags', fn ($tq) => $tq->where('name', 'like', "%{$search}%"));
+        $rawSearch = $request->input('q') ?? $request->input('search') ?? $request->input('query');
+        if (is_string($rawSearch) && trim($rawSearch) !== '') {
+            $search = mb_substr(trim($rawSearch), 0, 80);
+            $escaped = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $search);
+
+            $query->where(function ($q) use ($escaped) {
+                $q->where('name', 'like', "%{$escaped}%")
+                    ->orWhere('short_description', 'like', "%{$escaped}%")
+                    ->orWhere('description', 'like', "%{$escaped}%")
+                    ->orWhereHas('series', fn ($sq) => $sq->where('name', 'like', "%{$escaped}%")->orWhere('slug', 'like', "%{$escaped}%"))
+                    ->orWhereHas('tags', fn ($tq) => $tq->where('name', 'like', "%{$escaped}%"));
             });
         }
 
-        // Filter by product IDs (for wishlist and quick lookup)
         if ($request->filled('ids')) {
-            $ids = is_array($request->ids) ? $request->ids : explode(',', $request->ids);
-            $query->whereIn('id', $ids);
+            $rawIds = is_array($request->ids) ? $request->ids : explode(',', (string) $request->ids);
+            $ids = array_slice(array_values(array_filter(array_map('intval', $rawIds), fn ($id) => $id > 0)), 0, 100);
+            if (!empty($ids)) {
+                $query->whereIn('id', $ids);
+            } else {
+                $query->whereRaw('1 = 0');
+            }
         }
 
-        // Series filter
         if ($request->filled('series')) {
-            $seriesSlugs = is_array($request->series) ? $request->series : explode(',', $request->series);
+            $seriesSlugs = is_array($request->series) ? $request->series : explode(',', (string) $request->series);
+            $seriesSlugs = array_slice(array_filter(array_map('trim', $seriesSlugs)), 0, 20);
             $query->whereHas('series', fn ($q) => $q->whereIn('slug', $seriesSlugs));
         }
 
-        // Category filter
         if ($request->filled('category')) {
-            $query->whereHas('category', fn ($q) => $q->where('slug', $request->category));
+            $query->whereHas('category', fn ($q) => $q->where('slug', (string) $request->category));
         }
 
-        // Price range
-        if ($request->filled('min_price')) {
-            $query->where('price', '>=', (float) $request->min_price);
+        if ($request->filled('min_price') && is_numeric($request->min_price)) {
+            $query->where('price', '>=', max(0, (float) $request->min_price));
         }
-        if ($request->filled('max_price')) {
+        if ($request->filled('max_price') && is_numeric($request->max_price)) {
             $query->where('price', '<=', (float) $request->max_price);
         }
 
-        // In-stock only
         if ($request->boolean('in_stock')) {
             $query->where('stock_qty', '>', 0);
         }
 
-        // Sorting
         $sort = $request->input('sort', 'featured');
         match ($sort) {
             'price_asc' => $query->orderBy('price', 'asc'),
@@ -109,7 +129,8 @@ class StorefrontApiController extends Controller
             default => $query->orderBy('sort_order')->orderBy('is_featured', 'desc'),
         };
 
-        $products = $query->paginate($request->input('per_page', 12));
+        $perPage = min(48, max(1, (int) $request->input('per_page', 12)));
+        $paginator = $query->paginate($perPage);
 
         $allSeries = Series::withCount(['products' => fn ($q) => $q->active()])
             ->where('is_active', true)
@@ -120,36 +141,43 @@ class StorefrontApiController extends Controller
 
         return response()->json([
             'success' => true,
-            'products' => $products,
-            'series' => $allSeries,
-            'categories' => $allCategories,
+            'products' => [
+                'data' => ProductResource::collection($paginator->items()),
+                'current_page' => $paginator->currentPage(),
+                'last_page' => $paginator->lastPage(),
+                'per_page' => $paginator->perPage(),
+                'total' => $paginator->total(),
+            ],
+            'series' => SeriesResource::collection($allSeries),
+            'categories' => CategoryResource::collection($allCategories),
         ]);
     }
 
     public function product(string $slug): JsonResponse
     {
-        $product = Product::with(['series', 'category', 'images', 'tags', 'reviews.user', 'variations'])
+        $product = Product::with([
+            'series',
+            'category',
+            'images',
+            'tags',
+            'reviews' => fn ($q) => $q->where('is_approved', true)->latest()->with('user:id,name,avatar'),
+            'variations',
+        ])
             ->where('slug', $slug)
             ->active()
             ->firstOrFail();
 
-        $product->increment('view_count');
-
         $relatedProducts = Product::with(['series', 'primaryImage', 'images', 'variations'])
             ->active()
             ->where('id', '!=', $product->id)
-            ->where(function ($q) use ($product) {
-                if ($product->series_id) {
-                    $q->where('series_id', $product->series_id);
-                }
-            })
+            ->when($product->series_id, fn ($q) => $q->where('series_id', $product->series_id))
             ->take(4)
             ->get();
 
         return response()->json([
             'success' => true,
-            'product' => $product,
-            'relatedProducts' => $relatedProducts,
+            'product' => new ProductResource($product),
+            'relatedProducts' => ProductResource::collection($relatedProducts),
         ]);
     }
 
@@ -160,26 +188,30 @@ class StorefrontApiController extends Controller
             ->orderBy('sort_order')
             ->get();
 
-        return response()->json(['success' => true, 'series' => $series]);
+        return response()->json(['success' => true, 'series' => SeriesResource::collection($series)]);
     }
 
     public function categories(): JsonResponse
     {
         $categories = Category::where('is_active', true)->orderBy('sort_order')->get();
-        return response()->json(['success' => true, 'categories' => $categories]);
+
+        return response()->json(['success' => true, 'categories' => CategoryResource::collection($categories)]);
     }
 
     public function validateCoupon(Request $request): JsonResponse
     {
-        $request->validate([
-            'code' => 'required|string',
-            'subtotal' => 'required|numeric',
+        $validated = $request->validate([
+            'code' => ['required', 'string', 'max:64'],
+            'subtotal' => ['required', 'numeric', 'min:0'],
+            'email' => ['nullable', 'email', 'max:255'],
         ]);
 
+        $user = $this->resolveAuthenticatedCustomer($request);
         $res = $this->couponService->validateCoupon(
-            $request->code,
-            (float) $request->subtotal,
-            $request->user()
+            $validated['code'],
+            (float) $validated['subtotal'],
+            $user,
+            $validated['email'] ?? null
         );
 
         if (!$res['valid']) {
@@ -198,130 +230,200 @@ class StorefrontApiController extends Controller
         ]);
     }
 
-    public function checkout(Request $request): JsonResponse
+    public function checkout(CheckoutRequest $request): JsonResponse
     {
-        $request->validate([
-            'items' => 'required|array|min:1',
-            'items.*.product_id' => 'required|exists:products,id',
-            'items.*.qty' => 'required|integer|min:1',
-            'shipping_name' => 'required|string|max:255',
-            'shipping_phone' => 'required|string|max:20',
-            'shipping_address_line1' => 'required|string',
-            'shipping_city' => 'required|string',
-            'shipping_state' => 'required|string',
-            'shipping_pincode' => 'required|string',
-            'shipping_country' => 'required|string',
-            'shipping_method' => 'required|in:standard,express',
-            'payment_method' => 'required|in:razorpay,cod',
-        ]);
+        $user = $this->resolveAuthenticatedCustomer($request);
+        $validated = $request->validated();
 
-        try {
-            $user = $this->resolveCustomer($request);
-            $order = $this->orderService->createOrder($request->all(), $user);
+        if ($validated['payment_method'] === 'razorpay') {
+            $openQuery = Order::where('status', 'pending')
+                ->where('payment_status', 'pending')
+                ->where('payment_method', 'razorpay')
+                ->where('created_at', '>=', now()->subMinutes(30));
 
-            if ($order->payment_method === 'cod') {
-                $order->status = 'confirmed';
-                $order->confirmed_at = now();
-                $order->save();
-
-                return response()->json([
-                    'success' => true,
-                    'order' => $order->load('items'),
-                    'order_number' => $order->order_number,
-                    'payment_type' => 'cod',
-                ]);
+            if ($user) {
+                $openCount = (clone $openQuery)->where('user_id', $user->id)->count();
+            } else {
+                $guestEmail = strtolower(trim((string) ($validated['shipping_email'] ?? $validated['email'] ?? '')));
+                $openCount = $guestEmail !== ''
+                    ? (clone $openQuery)->whereRaw('LOWER(guest_email) = ?', [$guestEmail])->count()
+                    : 0;
             }
 
-            // Create Razorpay Gateway order
-            $razorpayOrderId = $this->razorpayService->createRazorpayOrder($order->total, $order->order_number);
-            $order->razorpay_order_id = $razorpayOrderId;
-            $order->save();
+            if ($openCount >= 3) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Too many unpaid pending orders. Complete or cancel an existing order first.',
+                ], 429);
+            }
+        }
 
-            $razorpayKey = $this->settingService->get('razorpay_key_id') ?: config('services.razorpay.key', env('RAZORPAY_KEY_ID'));
+        $order = $this->orderService->createOrder($validated, $user);
+
+        if ($order->payment_method === 'cod') {
+            $signedLookupUrl = $user
+                ? null
+                : URL::temporarySignedRoute('api.orders.guest', now()->addHours(48), ['orderNumber' => $order->order_number]);
 
             return response()->json([
                 'success' => true,
-                'order' => $order->load('items'),
+                'order' => new OrderResource($order->load(['items', 'statusHistories'])),
                 'order_number' => $order->order_number,
-                'payment_type' => 'razorpay',
-                'razorpay_order_id' => $razorpayOrderId,
-                'razorpay_key' => $razorpayKey,
-                'amount' => (int) round($order->total * 100),
+                'guest_order_url' => $signedLookupUrl,
+                'payment_type' => 'cod',
             ]);
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
         }
+
+        try {
+            $razorpayOrderId = $this->razorpayService->createRazorpayOrder(
+                (float) $order->total,
+                $order->order_number
+            );
+            $order->razorpay_order_id = $razorpayOrderId;
+            $order->save();
+        } catch (\Throwable $e) {
+            $this->orderService->cancelOrder($order, $user, 'Payment gateway initialization failed.');
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Online payment gateway is unavailable. Order has not been placed.',
+            ], 503);
+        }
+
+        $signedLookupUrl = $user
+            ? null
+            : URL::temporarySignedRoute('api.orders.guest', now()->addHours(48), ['orderNumber' => $order->order_number]);
+
+        return response()->json([
+            'success' => true,
+            'order' => new OrderResource($order->load(['items', 'statusHistories'])),
+            'order_number' => $order->order_number,
+            'guest_order_url' => $signedLookupUrl,
+            'payment_type' => 'razorpay',
+            'razorpay_order_id' => $razorpayOrderId,
+            'razorpay_key' => $this->razorpayService->getKeyId(),
+            'currency' => $this->razorpayService->getCurrency(),
+            'amount' => (int) round(((float) $order->total) * 100),
+        ]);
     }
 
     public function verifyPayment(Request $request): JsonResponse
     {
-        $request->validate([
-            'order_number' => 'required|exists:orders,order_number',
-            'razorpay_order_id' => 'required|string',
-            'razorpay_payment_id' => 'required|string',
-            'razorpay_signature' => 'required|string',
+        $validated = $request->validate([
+            'order_number' => ['required', 'string', 'max:64'],
+            'razorpay_order_id' => ['required', 'string', 'max:128'],
+            'razorpay_payment_id' => ['required', 'string', 'max:128'],
+            'razorpay_signature' => ['required', 'string', 'max:256'],
         ]);
 
-        $order = \App\Models\Order::where('order_number', $request->order_number)->firstOrFail();
+        return DB::transaction(function () use ($validated) {
+            $order = Order::where('razorpay_order_id', $validated['razorpay_order_id'])
+                ->lockForUpdate()
+                ->first();
 
-        $verified = $this->razorpayService->verifyPaymentSignature(
-            $request->razorpay_order_id,
-            $request->razorpay_payment_id,
-            $request->razorpay_signature
-        );
+            if (!$order || !hash_equals($order->order_number, $validated['order_number'])) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Order and payment reference mismatch.',
+                ], 422);
+            }
 
-        if ($verified) {
+            if ($order->payment_status === 'paid') {
+                return response()->json([
+                    'success' => true,
+                    'message' => 'Payment already verified.',
+                    'order' => new OrderResource($order->load(['items', 'statusHistories'])),
+                ]);
+            }
+
+            $verified = $this->razorpayService->verifyPaymentSignature(
+                $order->razorpay_order_id,
+                $validated['razorpay_payment_id'],
+                $validated['razorpay_signature']
+            );
+
+            if (!$verified) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Payment signature verification failed.',
+                ], 400);
+            }
+
+            $payment = $this->razorpayService->fetchPayment($validated['razorpay_payment_id']);
+            $expectedAmountPaise = (int) round(((float) $order->total) * 100);
+
+            if (
+                !$payment
+                || ($payment['order_id'] ?? null) !== $order->razorpay_order_id
+                || (int) ($payment['amount'] ?? -1) !== $expectedAmountPaise
+                || strtoupper((string) ($payment['currency'] ?? '')) !== $this->razorpayService->getCurrency()
+                || !(($payment['captured'] ?? false) === true || ($payment['status'] ?? '') === 'captured')
+            ) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Payment details could not be verified with gateway.',
+                ], 422);
+            }
+
+            $fromStatus = $order->status;
             $order->update([
                 'payment_status' => 'paid',
                 'status' => 'confirmed',
-                'razorpay_payment_id' => $request->razorpay_payment_id,
-                'razorpay_signature' => $request->razorpay_signature,
+                'razorpay_payment_id' => $validated['razorpay_payment_id'],
+                'razorpay_signature' => $validated['razorpay_signature'],
                 'confirmed_at' => now(),
+            ]);
+
+            OrderStatusHistory::create([
+                'order_id' => $order->id,
+                'from_status' => $fromStatus,
+                'to_status' => 'confirmed',
+                'note' => 'Online payment verified via Razorpay.',
             ]);
 
             return response()->json([
                 'success' => true,
                 'message' => 'Payment verified successfully.',
-                'order' => $order,
+                'order' => new OrderResource($order->load(['items', 'statusHistories'])),
             ]);
-        }
-
-        $order->update(['payment_status' => 'failed']);
-        return response()->json(['success' => false, 'message' => 'Payment signature verification failed.'], 400);
+        });
     }
 
-    public function customOrder(Request $request): JsonResponse
+    public function guestOrder(Request $request, string $orderNumber): JsonResponse
     {
-        $validated = $request->validate([
-            'name' => 'required|string|max:255',
-            'email' => 'required|email',
-            'phone' => 'nullable|string|max:20',
-            'character_name' => 'required|string|max:255',
-            'series_reference' => 'nullable|string|max:255',
-            'size_preference' => 'required|in:chibi,standard,large',
-            'budget_range' => 'nullable|string',
-            'notes' => 'nullable|string',
-            'reference_images.*' => 'nullable|image|max:5120',
+        $order = Order::with(['items', 'statusHistories'])
+            ->where('order_number', $orderNumber)
+            ->firstOrFail();
+
+        return response()->json([
+            'success' => true,
+            'order' => new OrderResource($order),
         ]);
+    }
+
+    public function customOrder(CustomOrderRequestForm $request): JsonResponse
+    {
+        $validated = $request->validated();
+        $user = $this->resolveAuthenticatedCustomer($request);
 
         $imageUrls = [];
         if ($request->hasFile('reference_images')) {
-            foreach ($request->file('reference_images') as $file) {
-                $path = $file->store('custom-orders', 'public');
-                $imageUrls[] = asset('storage/' . $path);
+            foreach (array_slice($request->file('reference_images'), 0, 5) as $file) {
+                $path = $file->store('custom-orders', 'local');
+                $imageUrls[] = $path;
             }
         }
 
         $customOrder = CustomOrderRequest::create([
-            'user_id' => $request->user()?->id,
+            'user_id' => $user?->id,
             'name' => $validated['name'],
             'email' => $validated['email'],
             'phone' => $validated['phone'] ?? '',
             'character_name' => $validated['character_name'],
-            'series_reference' => $validated['series_reference'],
+            'series_reference' => $validated['series_reference'] ?? null,
             'size_preference' => $validated['size_preference'],
-            'budget_range' => $validated['budget_range'],
-            'notes' => $validated['notes'],
+            'budget_range' => $validated['budget_range'] ?? null,
+            'notes' => $validated['notes'] ?? null,
             'reference_images' => $imageUrls,
             'status' => 'new',
         ]);
@@ -333,29 +435,28 @@ class StorefrontApiController extends Controller
         ]);
     }
 
-    public function contact(Request $request): JsonResponse
+    public function contact(ContactRequest $request): JsonResponse
     {
-        $request->validate([
-            'name' => 'required|string|max:255',
-            'email' => 'required|email',
-            'subject' => 'required|string',
-            'message' => 'required|string|min:10',
+        $validated = $request->validated();
+
+        ContactMessage::create([
+            'name' => $validated['name'],
+            'email' => $validated['email'],
+            'subject' => $validated['subject'],
+            'message' => $validated['message'],
+            'ip_address' => $request->ip(),
         ]);
 
         return response()->json([
             'success' => true,
-            'message' => 'Your message has been sent to our artisans. We will reply within 24 hours.',
+            'message' => 'Your message has been received. We will reply within 24 hours.',
         ]);
     }
 
-    protected function resolveCustomer(Request $request): ?\App\Models\User
+    protected function resolveAuthenticatedCustomer(Request $request): ?User
     {
-        $token = $request->bearerToken() ?? $request->header('X-Auth-Token');
-        if ($token) {
-            $user = \App\Models\User::where('remember_token', $token)->first();
-            if ($user && $user->is_active) return $user;
-        }
+        $user = Auth::guard('web')->user() ?? Auth::guard('sanctum')->user();
 
-        return $request->user();
+        return ($user instanceof User && $user->is_active) ? $user : null;
     }
 }

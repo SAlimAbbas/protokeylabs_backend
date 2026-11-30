@@ -23,6 +23,7 @@ class Order extends Model
         'razorpay_order_id',
         'razorpay_payment_id',
         'razorpay_signature',
+        'refund_id',
         'payment_data',
         'subtotal',
         'discount_amount',
@@ -51,6 +52,8 @@ class Order extends Model
         'shipped_at',
         'delivered_at',
         'cancelled_at',
+        'expires_at',
+        'refunded_at',
     ];
 
     protected function casts(): array
@@ -68,6 +71,8 @@ class Order extends Model
             'shipped_at' => 'datetime',
             'delivered_at' => 'datetime',
             'cancelled_at' => 'datetime',
+            'expires_at' => 'datetime',
+            'refunded_at' => 'datetime',
         ];
     }
 
@@ -75,18 +80,10 @@ class Order extends Model
     {
         static::creating(function (Order $order) {
             if (empty($order->order_number)) {
-                $todayCount = Order::whereDate('created_at', today())->count() + 1;
-                $order->order_number = 'PKL-' . now()->format('Ymd') . '-' . str_pad((string) $todayCount, 4, '0', STR_PAD_LEFT);
-            }
-        });
-
-        static::updated(function (Order $order) {
-            if ($order->wasChanged('status')) {
-                OrderStatusHistory::create([
-                    'order_id' => $order->id,
-                    'from_status' => $order->getOriginal('status'),
-                    'to_status' => $order->status,
-                ]);
+                do {
+                    $candidate = 'PKL-' . now()->format('Ymd') . '-' . strtoupper(bin2hex(random_bytes(4)));
+                } while (Order::where('order_number', $candidate)->exists());
+                $order->order_number = $candidate;
             }
         });
     }
