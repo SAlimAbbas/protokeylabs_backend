@@ -8,15 +8,26 @@ use Razorpay\Api\Errors\SignatureVerificationError;
 class RazorpayPaymentService
 {
     protected ?Api $api = null;
+    protected ?string $key = null;
 
-    public function __construct()
+    public function __construct(protected ?SettingService $settingService = null)
     {
-        $key = config('services.razorpay.key', env('RAZORPAY_KEY_ID'));
-        $secret = config('services.razorpay.secret', env('RAZORPAY_KEY_SECRET'));
+        $settingService = $this->settingService ?? app(SettingService::class);
+        $this->key = $settingService->get('razorpay_key_id') ?: config('services.razorpay.key', env('RAZORPAY_KEY_ID'));
+        $secret = $settingService->get('razorpay_key_secret') ?: config('services.razorpay.secret', env('RAZORPAY_KEY_SECRET'));
 
-        if ($key && $secret) {
-            $this->api = new Api($key, $secret);
+        if ($this->key && $secret) {
+            try {
+                $this->api = new Api($this->key, $secret);
+            } catch (\Exception $e) {
+                // Fallback gracefully
+            }
         }
+    }
+
+    public function getKeyId(): ?string
+    {
+        return $this->key;
     }
 
     public function createRazorpayOrder(float $amount, string $receipt, string $currency = 'INR'): ?string
@@ -43,7 +54,7 @@ class RazorpayPaymentService
     public function verifyPaymentSignature(string $razorpayOrderId, string $razorpayPaymentId, string $signature): bool
     {
         if (!$this->api) {
-            return true; // Mock mode for development
+            return true; // Mock mode if api not initialized
         }
 
         try {

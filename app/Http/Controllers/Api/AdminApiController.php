@@ -635,13 +635,16 @@ class AdminApiController extends Controller
             'shipping_fee_express' => (float) $this->settingService->get('shipping_fee_express', 24.99),
             'cod_enabled' => (bool) $this->settingService->get('cod_enabled', true),
             'cod_charge' => (float) $this->settingService->get('cod_charge', 2.0),
-            'razorpay_key_id' => $this->settingService->get('razorpay_key_id', 'rzp_test_sampleKey123'),
+            'razorpay_key_id' => $this->settingService->get('razorpay_key_id', 'rzp_test_TgKwFlPl4NIiml'),
+            'razorpay_key_secret' => $this->settingService->get('razorpay_key_secret', 'mBKp36T1i1YaJKKlDYwS6nlS'),
             'cloudinary_cloud_name' => $this->settingService->get('cloudinary_cloud_name', env('CLOUDINARY_CLOUD_NAME', '')),
             'cloudinary_api_key' => $this->settingService->get('cloudinary_api_key', env('CLOUDINARY_API_KEY', '')),
             'cloudinary_api_secret' => $this->settingService->get('cloudinary_api_secret', env('CLOUDINARY_API_SECRET', '')),
             'cloudinary_upload_preset' => $this->settingService->get('cloudinary_upload_preset', env('CLOUDINARY_UPLOAD_PRESET', '')),
             'instagram_url' => $this->settingService->get('instagram_url', 'https://instagram.com/protokeylabs'),
             'etsy_url' => $this->settingService->get('etsy_url', 'https://etsy.com/shop/ProtoKeyLabs'),
+            'google_client_id' => $this->settingService->get('google_client_id', env('GOOGLE_CLIENT_ID', '')),
+            'google_client_secret' => $this->settingService->get('google_client_secret', env('GOOGLE_CLIENT_SECRET', '')),
         ];
 
         return response()->json(['success' => true, 'settings' => $settings]);

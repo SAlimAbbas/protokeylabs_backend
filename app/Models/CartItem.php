@@ -14,6 +14,8 @@ class CartItem extends Model
         'user_id',
         'session_id',
         'product_id',
+        'scale',
+        'variation_id',
         'qty',
     ];
 

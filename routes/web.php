@@ -17,6 +17,7 @@ use App\Http\Controllers\RazorpayWebhookController;
 use App\Http\Controllers\ReviewController;
 use App\Http\Controllers\ShopController;
 use App\Http\Controllers\WishlistController;
+use App\Http\Controllers\Api\CustomerApiController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -86,6 +87,11 @@ Route::middleware('guest')->group(function () {
     Route::post('/forgot-password', [PasswordResetController::class, 'sendResetLinkEmail'])->name('password.email');
     Route::get('/reset-password/{token}', [PasswordResetController::class, 'showResetForm'])->name('password.reset');
     Route::post('/reset-password', [PasswordResetController::class, 'reset'])->name('password.update');
+
+    // Google OAuth Routes
+    Route::get('/login/google', [CustomerApiController::class, 'googleRedirect'])->name('login.google');
+    Route::get('/auth/google', [CustomerApiController::class, 'googleRedirect'])->name('auth.google');
+    Route::get('/auth/google/callback', [CustomerApiController::class, 'googleCallback'])->name('auth.google.callback');
 });
 
 // Authenticated Customer Dashboard

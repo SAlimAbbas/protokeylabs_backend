@@ -29,6 +29,17 @@ Route::prefix('auth')->group(function () {
     Route::post('/login', [CustomerApiController::class, 'login']);
     Route::post('/logout', [CustomerApiController::class, 'logout']);
     Route::get('/me', [CustomerApiController::class, 'me']);
+
+    // Google OAuth Endpoints
+    Route::get('/google/url', [CustomerApiController::class, 'getGoogleAuthUrl']);
+    Route::get('/google/redirect', [CustomerApiController::class, 'googleRedirect']);
+    Route::get('/google/callback', [CustomerApiController::class, 'googleCallback']);
+    Route::post('/google', [CustomerApiController::class, 'googleVerify']);
+    Route::get('/google', [CustomerApiController::class, 'googleRedirect']);
+
+    // Password Reset Endpoints
+    Route::post('/forgot-password', [CustomerApiController::class, 'forgotPassword']);
+    Route::post('/reset-password', [CustomerApiController::class, 'resetPassword']);
 });
 
 Route::prefix('account')->group(function () {
@@ -36,8 +47,18 @@ Route::prefix('account')->group(function () {
     Route::get('/orders/{orderNumber}', [CustomerApiController::class, 'order']);
     Route::post('/orders/{orderNumber}/cancel', [CustomerApiController::class, 'cancelOrder']);
 
+    // Cart Database Sync & Mutations
+    Route::get('/cart', [CustomerApiController::class, 'getCart']);
+    Route::post('/cart/sync', [CustomerApiController::class, 'syncCart']);
+    Route::post('/cart/add', [CustomerApiController::class, 'addToCart']);
+    Route::put('/cart/{id}', [CustomerApiController::class, 'updateCartQty']);
+    Route::delete('/cart/{id}', [CustomerApiController::class, 'removeFromCart']);
+    Route::delete('/cart', [CustomerApiController::class, 'clearCart']);
+
+    // Wishlist
     Route::get('/wishlist', [CustomerApiController::class, 'wishlist']);
     Route::post('/wishlist/toggle', [CustomerApiController::class, 'toggleWishlist']);
+    Route::post('/wishlist/sync', [CustomerApiController::class, 'syncWishlist']);
 
     Route::put('/profile', [CustomerApiController::class, 'updateProfile']);
     Route::put('/password', [CustomerApiController::class, 'changePassword']);
