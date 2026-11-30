@@ -635,8 +635,8 @@ class AdminApiController extends Controller
             'shipping_fee_express' => (float) $this->settingService->get('shipping_fee_express', 24.99),
             'cod_enabled' => (bool) $this->settingService->get('cod_enabled', true),
             'cod_charge' => (float) $this->settingService->get('cod_charge', 2.0),
-            'razorpay_key_id' => $this->settingService->get('razorpay_key_id', 'rzp_test_TgKwFlPl4NIiml'),
-            'razorpay_key_secret' => $this->settingService->get('razorpay_key_secret', 'mBKp36T1i1YaJKKlDYwS6nlS'),
+            'razorpay_key_id' => $this->settingService->get('razorpay_key_id', ''),
+            'razorpay_key_secret' => $this->settingService->get('razorpay_key_secret', ''),
             'cloudinary_cloud_name' => $this->settingService->get('cloudinary_cloud_name', env('CLOUDINARY_CLOUD_NAME', '')),
             'cloudinary_api_key' => $this->settingService->get('cloudinary_api_key', env('CLOUDINARY_API_KEY', '')),
             'cloudinary_api_secret' => $this->settingService->get('cloudinary_api_secret', env('CLOUDINARY_API_SECRET', '')),
@@ -673,11 +673,6 @@ class AdminApiController extends Controller
         if ($token) {
             $admin = AdminUser::where('remember_token', $token)->first();
             if ($admin) return $admin;
-        }
-
-        // Fallback demo admin for local testing if requested
-        if ($request->header('X-Demo-Admin') === 'true') {
-            return AdminUser::first();
         }
 
         return null;

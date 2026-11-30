@@ -36,22 +36,6 @@ class PasswordResetController extends Controller
 
     public function reset(Request $request): RedirectResponse
     {
-        $request->validate([
-            'token' => 'required',
-            'email' => 'required|email',
-            'password' => 'required|confirmed|min:8',
-        ]);
-
-        $user = User::where('email', $request->email)->first();
-        if ($user) {
-            $user->forceFill([
-                'password' => Hash::make($request->password),
-                'remember_token' => Str::random(60),
-            ])->save();
-
-            return redirect()->route('login')->with('success', 'Your password has been reset!');
-        }
-
-        return back()->withErrors(['email' => 'We could not find a user with that email address.']);
+        abort(410, 'Web password reset has been disabled.');
     }
 }
