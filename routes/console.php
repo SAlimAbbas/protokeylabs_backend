@@ -1,6 +1,7 @@
 <?php
 
 use App\Models\AdminUser;
+use App\Models\User;
 use App\Services\OrderService;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
@@ -51,5 +52,13 @@ Artisan::command('app:create-admin', function () {
     $this->info("Administrator [{$admin->email}] created successfully.");
     return self::SUCCESS;
 })->purpose('Interactively create a production administrator user');
+
+Artisan::command('app:verify-existing-users', function () {
+    $updated = User::whereNull('email_verified_at')
+        ->update(['email_verified_at' => now()]);
+
+    $this->info("Marked {$updated} existing user account(s) as email-verified.");
+    return self::SUCCESS;
+})->purpose('One-off rollout helper: mark pre-existing customer accounts as email-verified');
 
 Schedule::command('orders:expire-unpaid')->everyFiveMinutes();

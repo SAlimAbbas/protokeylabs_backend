@@ -299,28 +299,28 @@ class ProductSeeder extends Seeder
                 ]);
             }
 
-            // Scale & Height Variations
-            $product->variations()->delete();
+            // Scale & Height Variations (update in place to preserve existing variation IDs)
             foreach ($variations as $idx => $v) {
-                ProductVariation::create([
-                    'product_id' => $product->id,
-                    'scale' => $v['scale'],
-                    'scale_label' => $v['scale_label'],
-                    'height_cm' => $v['height_cm'],
-                    'price' => $v['price'],
-                    'compare_price' => $v['compare_price'] ?? null,
-                    'sku' => $v['sku'],
-                    'stock_qty' => $v['stock_qty'],
-                    'is_default' => !empty($v['is_default']),
-                    'sort_order' => $idx,
-                ]);
+                ProductVariation::updateOrCreate(
+                    ['product_id' => $product->id, 'scale' => $v['scale']],
+                    [
+                        'scale_label' => $v['scale_label'],
+                        'height_cm' => $v['height_cm'],
+                        'price' => $v['price'],
+                        'compare_price' => $v['compare_price'] ?? null,
+                        'sku' => $v['sku'],
+                        'stock_qty' => $v['stock_qty'],
+                        'is_default' => !empty($v['is_default']),
+                        'sort_order' => $idx,
+                    ]
+                );
             }
 
             // Tags
             $product->tags()->syncWithoutDetaching([$tagHandPainted->id, $tagResin->id, $tagLimited->id]);
 
-            // Sample verified review
-            if ($user) {
+            // Sample verified review (local development only)
+            if (app()->environment('local') && $user) {
                 Review::firstOrCreate(
                     ['product_id' => $product->id, 'user_id' => $user->id],
                     [

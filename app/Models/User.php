@@ -38,6 +38,20 @@ class User extends Authenticatable implements MustVerifyEmail
         $this->notify(new QueuedResetPasswordNotification($token));
     }
 
+    public function getEmailForVerification(): string
+    {
+        return (string) ($this->pending_email ?: $this->email);
+    }
+
+    public function routeNotificationForMail($notification = null): string
+    {
+        if ($notification instanceof \Illuminate\Auth\Notifications\VerifyEmail && !empty($this->pending_email)) {
+            return (string) $this->pending_email;
+        }
+
+        return (string) $this->email;
+    }
+
     protected function casts(): array
     {
         return [

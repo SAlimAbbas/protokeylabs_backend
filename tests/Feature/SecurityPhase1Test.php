@@ -438,13 +438,21 @@ class SecurityPhase1Test extends TestCase
         $res->assertRedirect();
         $this->assertStringContainsString('error=invalid_state', $res->headers->get('Location'));
 
-        // Valid OAuth exchange code works once and cannot be replayed
+        // Valid OAuth exchange code bound to browser nonce cookie works once and cannot be replayed
         $newUser = $this->makeUser('oauth_exchange@example.com');
-        Cache::put('oauth_exchange:test_code_123', ['user_id' => $newUser->id], now()->addSeconds(60));
-        $this->postJson('/api/auth/google/exchange', ['code' => 'test_code_123'])
+        $nonce = 'test_nonce_secret_value_123';
+        Cache::put('oauth_exchange:test_code_123', [
+            'user_id' => $newUser->id,
+            'nonce_hash' => hash('sha256', $nonce),
+        ], now()->addSeconds(60));
+        $this->withCredentials()
+            ->withUnencryptedCookie('pkl_oauth_nonce', $nonce)
+            ->postJson('/api/auth/google/exchange', ['code' => 'test_code_123'])
             ->assertStatus(200)
             ->assertJsonPath('user.email', 'oauth_exchange@example.com');
-        $this->postJson('/api/auth/google/exchange', ['code' => 'test_code_123'])
+        $this->withCredentials()
+            ->withUnencryptedCookie('pkl_oauth_nonce', $nonce)
+            ->postJson('/api/auth/google/exchange', ['code' => 'test_code_123'])
             ->assertStatus(401);
     }
 
@@ -629,11 +637,31 @@ class SecurityPhase1Test extends TestCase
         $this->assertEquals(5, $product->fresh()->stock_qty);
         $this->assertEquals(5, $variation->fresh()->stock_qty);
 
-        // Verify no duplicate status history rows on admin status update
+        // Verify no duplicate status history rows on valid admin status transition
+        $activeOrder = Order::create([
+            'user_id' => $user->id,
+            'status' => 'confirmed',
+            'payment_status' => 'pending',
+            'payment_method' => 'cod',
+            'subtotal' => 100.00,
+            'discount_amount' => 0.00,
+            'shipping_charge' => 0.00,
+            'tax_amount' => 0.00,
+            'total' => 102.00,
+            'cod_charge' => 2.00,
+            'shipping_name' => 'Collector',
+            'shipping_phone' => '+919876543210',
+            'shipping_address_line1' => '221B Collector St',
+            'shipping_city' => 'Mumbai',
+            'shipping_state' => 'MH',
+            'shipping_pincode' => '400001',
+            'shipping_country' => 'India',
+            'shipping_method' => 'standard',
+        ]);
         $admin = $this->makeAdmin();
         Sanctum::actingAs($admin);
-        $this->putJson("/api/admin/orders/{$order->id}/status", ['status' => 'processing'])->assertStatus(200);
-        $this->assertEquals(1, OrderStatusHistory::where('order_id', $order->id)->where('to_status', 'processing')->count());
+        $this->putJson("/api/admin/orders/{$activeOrder->id}/status", ['status' => 'processing'])->assertStatus(200);
+        $this->assertEquals(1, OrderStatusHistory::where('order_id', $activeOrder->id)->where('to_status', 'processing')->count());
 
         // Verify product update preserves existing variation ID
         $this->putJson("/api/admin/products/{$product->id}", [
@@ -808,8 +836,10 @@ class SecurityPhase1Test extends TestCase
             'current_password' => 'CollectorPass#2026!',
         ])->assertStatus(200);
 
-        $this->assertNull($user->fresh()->email_verified_at);
-        $this->assertEquals('newmail@example.com', $user->fresh()->email);
+        // Current email remains unchanged & verified while new email sits in pending_email until verified
+        $this->assertEquals('oldmail@example.com', $user->fresh()->email);
+        $this->assertEquals('newmail@example.com', $user->fresh()->pending_email);
+        $this->assertNotNull($user->fresh()->email_verified_at);
 
         // Admin deactivating customer revokes tokens & increments auth_version
         $user->createToken('device-1');

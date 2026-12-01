@@ -48,9 +48,14 @@ class AppServiceProvider extends ServiceProvider
         RateLimiter::for('admin-login', function (Request $request) use ($json429) {
             $email = strtolower(trim((string) $request->input('email', '')));
 
-            return Limit::perMinutes(15, 5)
-                ->by($email . '|' . $request->ip())
-                ->response($json429);
+            return [
+                Limit::perMinutes(15, 5)
+                    ->by('adm_em|' . $email . '|' . $request->ip())
+                    ->response($json429),
+                Limit::perMinutes(15, 20)
+                    ->by('adm_ip|' . $request->ip())
+                    ->response($json429),
+            ];
         });
 
         RateLimiter::for('register', fn (Request $request) =>

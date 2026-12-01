@@ -24,13 +24,16 @@ use App\Models\User;
 use App\Services\AuditService;
 use App\Services\CloudinaryService;
 use App\Services\GoogleAuthService;
+use App\Services\OrderService;
 use App\Services\RazorpayPaymentService;
 use App\Services\SettingService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Storage;
 
 class AdminApiController extends Controller
 {
@@ -39,6 +42,7 @@ class AdminApiController extends Controller
         protected CloudinaryService $cloudinaryService,
         protected RazorpayPaymentService $razorpayService,
         protected GoogleAuthService $googleAuthService,
+        protected OrderService $orderService,
         protected AuditService $auditService
     ) {}
 
@@ -49,13 +53,38 @@ class AdminApiController extends Controller
             'password' => ['required', 'string'],
         ]);
 
-        $admin = AdminUser::where('email', strtolower(trim($validated['email'])))->first();
+        $email = strtolower(trim($validated['email']));
+        $lockKey = 'admin_login_lock:' . sha1($email);
+        $failKey = 'admin_login_fails:' . sha1($email);
+
+        if (Cache::has($lockKey)) {
+            $this->auditService->log(
+                action: 'admin.login.locked',
+                actorType: 'admin',
+                actorEmail: $email,
+                request: $request
+            );
+
+            return response()->json([
+                'success' => false,
+                'message' => 'This administrator account is temporarily locked due to repeated failed attempts. Please try again in 15 minutes.',
+            ], 429);
+        }
+
+        $admin = AdminUser::where('email', $email)->first();
 
         if (!$admin || !Hash::check($validated['password'], (string) $admin->password)) {
+            $failures = ((int) Cache::get($failKey, 0)) + 1;
+            Cache::put($failKey, $failures, now()->addMinutes(15));
+            if ($failures >= 5) {
+                Cache::put($lockKey, true, now()->addMinutes(15));
+            }
+
             $this->auditService->log(
                 action: 'admin.login.failed',
                 actorType: 'admin',
-                actorEmail: $validated['email'],
+                actorEmail: $email,
+                metadata: ['failures' => $failures],
                 request: $request
             );
 
@@ -64,6 +93,9 @@ class AdminApiController extends Controller
                 'message' => 'Invalid administrator credentials.',
             ], 401);
         }
+
+        Cache::forget($failKey);
+        Cache::forget($lockKey);
 
         Auth::guard('admin')->login($admin);
         if ($request->hasSession()) {
@@ -399,43 +431,33 @@ class AdminApiController extends Controller
         ]);
 
         $order = Order::findOrFail($id);
-        $fromStatus = $order->status;
-        $order->status = $validated['status'];
-
-        if ($validated['status'] === 'shipped' && !$order->shipped_at) {
-            $order->shipped_at = now();
-        }
-        if ($validated['status'] === 'delivered' && !$order->delivered_at) {
-            $order->delivered_at = now();
-        }
-        if ($validated['status'] === 'confirmed' && !$order->confirmed_at) {
-            $order->confirmed_at = now();
-        }
-        $order->save();
-
-        OrderStatusHistory::create([
-            'order_id' => $order->id,
-            'from_status' => $fromStatus,
-            'to_status' => $validated['status'],
-            'note' => $validated['note'] ?? 'Status updated by administrator.',
-            'admin_user_id' => $admin->id,
-        ]);
-
-        $this->auditService->log(
-            action: 'order.status.updated',
-            actorType: 'admin',
-            actorId: $admin->id,
-            actorEmail: $admin->email,
-            targetType: 'order',
-            targetId: $order->id,
-            metadata: ['from' => $fromStatus, 'to' => $validated['status']],
-            request: $request
+        $updated = $this->orderService->adminTransitionStatus(
+            $order,
+            $validated['status'],
+            $admin,
+            $validated['note'] ?? null,
+            $request
         );
 
         return response()->json([
             'success' => true,
-            'order' => $order->load(['items', 'statusHistories']),
+            'order' => $updated,
             'message' => 'Order status updated.',
+        ]);
+    }
+
+    public function retryOrderRefund(Request $request, int $id): JsonResponse
+    {
+        /** @var AdminUser $admin */
+        $admin = $request->attributes->get('admin_user');
+
+        $order = Order::findOrFail($id);
+        $updated = $this->orderService->retryRefund($order, $admin, $request);
+
+        return response()->json([
+            'success' => true,
+            'order' => $updated,
+            'message' => 'Refund processed successfully via Razorpay.',
         ]);
     }
 
@@ -444,8 +466,15 @@ class AdminApiController extends Controller
         $validated = $request->validated();
         $order = Order::findOrFail($id);
 
+        if (in_array($order->status, ['cancelled', 'refunded'], true)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Cannot attach tracking details to a cancelled or refunded order.',
+            ], 422);
+        }
+
         $fromStatus = $order->status;
-        $nextStatus = $order->status === 'pending' ? 'shipped' : $order->status;
+        $nextStatus = in_array($order->status, ['pending', 'confirmed', 'processing'], true) ? 'shipped' : $order->status;
 
         $order->update([
             'shipping_carrier' => $validated['shipping_carrier'],
@@ -467,7 +496,7 @@ class AdminApiController extends Controller
             ]);
         }
 
-        return response()->json(['success' => true, 'order' => $order, 'message' => 'Carrier tracking saved.']);
+        return response()->json(['success' => true, 'order' => $order->load(['items', 'statusHistories', 'user:id,name,email']), 'message' => 'Carrier tracking saved.']);
     }
 
     public function getCustomers(Request $request): JsonResponse
@@ -629,6 +658,27 @@ class AdminApiController extends Controller
         $cor->update($validated);
 
         return response()->json(['success' => true, 'customOrder' => $cor, 'message' => 'Commission updated.']);
+    }
+
+    public function getCustomOrderAttachment(int $id, int $index)
+    {
+        $cor = CustomOrderRequest::findOrFail($id);
+        $images = is_array($cor->reference_images) ? array_values($cor->reference_images) : [];
+
+        if (!isset($images[$index]) || !is_string($images[$index])) {
+            abort(404, 'Attachment not found.');
+        }
+
+        $path = ltrim($images[$index], '/');
+        if (!str_starts_with($path, 'custom-orders/') || str_contains($path, '..')) {
+            abort(404, 'Attachment not found.');
+        }
+
+        if (!Storage::disk('local')->exists($path)) {
+            abort(404, 'Attachment file is missing.');
+        }
+
+        return Storage::disk('local')->response($path);
     }
 
     public function getSeries(): JsonResponse

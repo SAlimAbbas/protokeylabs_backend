@@ -103,17 +103,9 @@ class CloudinaryService
         $tempReencodedPath = null;
 
         if (!$isVideo) {
-            $info = @getimagesize($uploadPath);
-            if ($info === false || empty($info[0]) || empty($info[1])) {
-                throw new \InvalidArgumentException('Uploaded file is not a valid image.');
-            }
-            if ($info[0] > self::MAX_IMAGE_DIMENSION || $info[1] > self::MAX_IMAGE_DIMENSION) {
-                throw new \InvalidArgumentException('Image dimensions exceed maximum allowed size.');
-            }
-            $tempReencodedPath = $this->reencodeImageStripExif($uploadPath, $info['mime'] ?? $mime);
-            if ($tempReencodedPath !== null) {
-                $uploadPath = $tempReencodedPath;
-            }
+            $prepared = $this->validateAndPrepareImage($file);
+            $uploadPath = $prepared['path'];
+            $tempReencodedPath = $prepared['temp_path'];
         }
 
         try {
@@ -157,7 +149,60 @@ class CloudinaryService
         }
     }
 
-    protected function reencodeImageStripExif(string $sourcePath, string $mime): ?string
+    public function storePrivateImageStripExif(UploadedFile $file, string $directory = 'custom-orders', string $disk = 'local'): string
+    {
+        if ((int) $file->getSize() > self::MAX_IMAGE_BYTES) {
+            throw new \InvalidArgumentException('Image file exceeds the 8 MB limit.');
+        }
+
+        $prepared = $this->validateAndPrepareImage($file);
+        try {
+            $contents = @file_get_contents($prepared['path']);
+            if ($contents === false) {
+                throw new \RuntimeException('Failed to read processed image.');
+            }
+
+            $filename = bin2hex(random_bytes(16)) . '.' . $prepared['ext'];
+            $storagePath = trim($directory, '/') . '/' . $filename;
+            \Illuminate\Support\Facades\Storage::disk($disk)->put($storagePath, $contents);
+
+            return $storagePath;
+        } finally {
+            if ($prepared['temp_path'] && file_exists($prepared['temp_path'])) {
+                @unlink($prepared['temp_path']);
+            }
+        }
+    }
+
+    protected function validateAndPrepareImage(UploadedFile $file): array
+    {
+        $sourcePath = $file->getRealPath();
+        $mime = (string) $file->getMimeType();
+        $info = @getimagesize($sourcePath);
+        if ($info === false || empty($info[0]) || empty($info[1])) {
+            throw new \InvalidArgumentException('Uploaded file is not a valid image.');
+        }
+        if ($info[0] > self::MAX_IMAGE_DIMENSION || $info[1] > self::MAX_IMAGE_DIMENSION) {
+            throw new \InvalidArgumentException('Image dimensions exceed maximum allowed size.');
+        }
+
+        $detectedMime = $info['mime'] ?? $mime;
+        $ext = match ($detectedMime) {
+            'image/png' => 'png',
+            'image/webp' => 'webp',
+            default => 'jpg',
+        };
+
+        $tempReencodedPath = $this->reencodeImageStripExif($sourcePath, $detectedMime);
+
+        return [
+            'path' => $tempReencodedPath ?? $sourcePath,
+            'temp_path' => $tempReencodedPath,
+            'ext' => $ext,
+        ];
+    }
+
+    public function reencodeImageStripExif(string $sourcePath, string $mime): ?string
     {
         if (!function_exists('imagecreatetruecolor')) {
             return null;

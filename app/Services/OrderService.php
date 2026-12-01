@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\AdminUser;
 use App\Models\Coupon;
 use App\Models\Order;
 use App\Models\OrderItem;
@@ -9,11 +10,22 @@ use App\Models\OrderStatusHistory;
 use App\Models\Product;
 use App\Models\ProductVariation;
 use App\Models\User;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class OrderService
 {
+    private const ALLOWED_ADMIN_TRANSITIONS = [
+        'pending' => ['confirmed', 'cancelled'],
+        'confirmed' => ['processing', 'shipped', 'cancelled'],
+        'processing' => ['shipped', 'cancelled'],
+        'shipped' => ['delivered'],
+        'delivered' => [],
+        'cancelled' => [],
+        'refunded' => [],
+    ];
+
     public function __construct(
         protected InventoryService $inventoryService,
         protected CouponService $couponService,
@@ -46,19 +58,17 @@ class OrderService
                 ]);
             }
 
-            // Merge duplicate line items (product_id + variation_id + scale) so split lines cannot bypass stock or per-line caps
+            // Merge duplicate line items (product_id + variation_id) so split lines cannot bypass stock or per-line caps
             $mergedItems = [];
             foreach ($data['items'] as $rawItem) {
                 $pid = (int) $rawItem['product_id'];
                 $vid = !empty($rawItem['variation_id']) ? (int) $rawItem['variation_id'] : null;
-                $scale = !empty($rawItem['scale']) ? (string) $rawItem['scale'] : null;
-                $key = "{$pid}:" . ($vid ?? 'none') . ':' . ($scale ?? 'none');
+                $key = "{$pid}:" . ($vid ?? 'none');
 
                 if (!isset($mergedItems[$key])) {
                     $mergedItems[$key] = [
                         'product_id' => $pid,
                         'variation_id' => $vid,
-                        'scale' => $scale,
                         'qty' => (int) $rawItem['qty'],
                     ];
                 } else {
@@ -94,24 +104,7 @@ class OrderService
                     ]);
                 }
 
-                $variation = null;
-                if ($item['variation_id'] !== null) {
-                    $variation = $product->variations()
-                        ->where('id', $item['variation_id'])
-                        ->lockForUpdate()
-                        ->first();
-
-                    if (!$variation) {
-                        throw ValidationException::withMessages([
-                            'items' => ['Selected product variation does not belong to this product.'],
-                        ]);
-                    }
-                } elseif ($item['scale'] !== null) {
-                    $variation = $product->variations()
-                        ->where('scale', $item['scale'])
-                        ->lockForUpdate()
-                        ->first();
-                }
+                $variation = $this->resolveLockedVariation($product, $item['variation_id']);
 
                 if (!$this->inventoryService->reserveStock($product->id, $item['qty'], $variation?->id)) {
                     throw ValidationException::withMessages([
@@ -121,7 +114,7 @@ class OrderService
 
                 $unitPrice = $variation ? (float) $variation->price : (float) $product->price;
                 $sku = $variation ? ($variation->sku ?? $product->sku) : $product->sku;
-                $scale = $variation ? $variation->scale : ($item['scale'] ?? '1/6');
+                $scale = $variation ? $variation->scale : null;
                 $lineSubtotal = round($unitPrice * $item['qty'], 2);
                 $subtotal = round($subtotal + $lineSubtotal, 2);
 
@@ -181,17 +174,10 @@ class OrderService
             }
 
             // Server-side shipping and COD calculation
-            $freeShippingThreshold = (float) $this->settingService->get('free_shipping_threshold', 75.0);
-            $standardShippingFee = (float) $this->settingService->get('shipping_fee_standard', 9.99);
-            $expressShippingFee = (float) $this->settingService->get('shipping_fee_express', 24.99);
-            $codChargeFee = (float) $this->settingService->get('cod_charge', 2.0);
-
             $shippingMethod = $data['shipping_method'] ?? 'standard';
-            $shippingCharge = $shippingMethod === 'express'
-                ? $expressShippingFee
-                : ($subtotal >= $freeShippingThreshold ? 0.0 : $standardShippingFee);
-
-            $codCharge = $paymentMethod === 'cod' ? $codChargeFee : 0.0;
+            $charges = $this->calculateCharges($subtotal, $shippingMethod, $paymentMethod);
+            $shippingCharge = $charges['shipping_charge'];
+            $codCharge = $charges['cod_charge'];
             $taxAmount = 0.0;
             $total = round(max(0, ($subtotal - $discountAmount) + $shippingCharge + $codCharge + $taxAmount), 2);
 
@@ -242,15 +228,247 @@ class OrderService
         });
     }
 
-    public function cancelOrder(Order $order, ?User $user = null, ?string $reason = null): bool
+    public function quoteOrder(array $data, ?User $user = null): array
     {
-        return DB::transaction(function () use ($order, $user, $reason) {
+        $paymentMethod = $data['payment_method'] ?? 'cod';
+        $shippingMethod = $data['shipping_method'] ?? 'standard';
+        $guestEmail = $user ? null : strtolower(trim((string) ($data['email'] ?? $data['shipping_email'] ?? '')));
+
+        $mergedItems = [];
+        foreach ($data['items'] as $rawItem) {
+            $pid = (int) $rawItem['product_id'];
+            $vid = !empty($rawItem['variation_id']) ? (int) $rawItem['variation_id'] : null;
+            $key = "{$pid}:" . ($vid ?? 'none');
+            $qty = min(10, max(1, (int) ($rawItem['qty'] ?? 1)));
+
+            if (!isset($mergedItems[$key])) {
+                $mergedItems[$key] = ['product_id' => $pid, 'variation_id' => $vid, 'qty' => $qty];
+            } else {
+                $mergedItems[$key]['qty'] = min(10, $mergedItems[$key]['qty'] + $qty);
+            }
+        }
+
+        $subtotal = 0.0;
+        $quotedItems = [];
+
+        foreach ($mergedItems as $item) {
+            $product = Product::with(['variations'])
+                ->where('id', $item['product_id'])
+                ->where('is_active', true)
+                ->first();
+
+            if (!$product) {
+                throw ValidationException::withMessages([
+                    'items' => ['One or more selected products are unavailable.'],
+                ]);
+            }
+
+            $variation = $this->resolveLockedVariation($product, $item['variation_id'], false);
+            $unitPrice = $variation ? (float) $variation->price : (float) $product->price;
+            $availableStock = $variation ? (int) $variation->stock_qty : (int) $product->stock_qty;
+
+            if ($availableStock < $item['qty']) {
+                throw ValidationException::withMessages([
+                    'items' => ["Insufficient stock for {$product->name}."],
+                ]);
+            }
+
+            $lineSubtotal = round($unitPrice * $item['qty'], 2);
+            $subtotal = round($subtotal + $lineSubtotal, 2);
+
+            $quotedItems[] = [
+                'product_id' => $product->id,
+                'variation_id' => $variation?->id,
+                'name' => $product->name,
+                'scale' => $variation ? $variation->scale : null,
+                'price' => $unitPrice,
+                'qty' => $item['qty'],
+                'subtotal' => $lineSubtotal,
+                'stock_qty' => $availableStock,
+            ];
+        }
+
+        $discountAmount = 0.0;
+        $couponCode = null;
+        $couponMessage = null;
+
+        if (!empty($data['coupon_code'])) {
+            $couponRes = $this->couponService->validateCoupon(
+                (string) $data['coupon_code'],
+                $subtotal,
+                $user,
+                $guestEmail ?: null
+            );
+
+            if (!$couponRes['valid']) {
+                throw ValidationException::withMessages([
+                    'coupon_code' => [$couponRes['message']],
+                ]);
+            }
+
+            $discountAmount = (float) $couponRes['discount_amount'];
+            $couponCode = $couponRes['coupon']->code;
+            $couponMessage = $couponRes['message'];
+        }
+
+        $charges = $this->calculateCharges($subtotal, $shippingMethod, $paymentMethod);
+        $total = round(max(0, ($subtotal - $discountAmount) + $charges['shipping_charge'] + $charges['cod_charge']), 2);
+
+        return [
+            'items' => $quotedItems,
+            'subtotal' => $subtotal,
+            'discount_amount' => $discountAmount,
+            'coupon_code' => $couponCode,
+            'coupon_message' => $couponMessage,
+            'shipping_charge' => $charges['shipping_charge'],
+            'cod_charge' => $charges['cod_charge'],
+            'tax_amount' => 0.0,
+            'total' => $total,
+            'free_shipping_threshold' => $charges['free_shipping_threshold'],
+        ];
+    }
+
+    public function applyVerifiedPayment(
+        int $orderId,
+        string $paymentId,
+        ?string $signature,
+        int $amountPaise,
+        string $currency,
+        string $note
+    ): array {
+        return DB::transaction(function () use ($orderId, $paymentId, $signature, $amountPaise, $currency, $note) {
+            /** @var Order $order */
+            $order = Order::where('id', $orderId)->lockForUpdate()->firstOrFail();
+
+            if ($order->payment_status === 'paid' && !in_array($order->status, ['cancelled', 'refunded'], true)) {
+                return ['outcome' => 'already_paid', 'order' => $order];
+            }
+
+            $expectedAmountPaise = (int) round(((float) $order->total) * 100);
+            if ($amountPaise !== $expectedAmountPaise || strtoupper($currency) !== $this->paymentService->getCurrency()) {
+                return ['outcome' => 'mismatch', 'order' => $order];
+            }
+
+            if ($order->status === 'pending' && in_array($order->payment_status, ['pending', 'failed'], true)) {
+                $order->payment_status = 'paid';
+                $order->status = 'confirmed';
+                $order->razorpay_payment_id = $paymentId;
+                if ($signature !== null) {
+                    $order->razorpay_signature = $signature;
+                }
+                $order->confirmed_at = $order->confirmed_at ?? now();
+                $order->save();
+
+                OrderStatusHistory::create([
+                    'order_id' => $order->id,
+                    'from_status' => 'pending',
+                    'to_status' => 'confirmed',
+                    'note' => $note,
+                ]);
+
+                return ['outcome' => 'confirmed', 'order' => $order];
+            }
+
+            if ($order->status === 'cancelled' && $order->payment_status === 'pending') {
+                $paymentData = is_array($order->payment_data) ? $order->payment_data : [];
+                $paymentData['late_payment_id'] = $paymentId;
+
+                $order->razorpay_payment_id = $paymentId;
+                if ($signature !== null) {
+                    $order->razorpay_signature = $signature;
+                }
+
+                $refundId = $this->paymentService->refundPayment($paymentId, (float) $order->total);
+
+                if ($refundId) {
+                    $order->payment_status = 'refunded';
+                    $order->refund_id = $refundId;
+                    $order->refunded_at = now();
+                    $paymentData['needs_refund'] = false;
+                    unset($paymentData['refund_failure_reason']);
+                    $order->payment_data = $paymentData;
+                    $order->save();
+
+                    OrderStatusHistory::create([
+                        'order_id' => $order->id,
+                        'from_status' => 'cancelled',
+                        'to_status' => 'cancelled',
+                        'note' => "Late payment {$paymentId} received after order cancellation/expiry and automatically refunded ({$refundId}).",
+                    ]);
+
+                    $this->auditService->log(
+                        action: 'order.late_payment_refunded',
+                        actorType: 'system',
+                        targetType: 'order',
+                        targetId: $order->id,
+                        metadata: ['order_number' => $order->order_number, 'payment_id' => $paymentId, 'refund_id' => $refundId]
+                    );
+
+                    return ['outcome' => 'late_payment_refunded', 'order' => $order];
+                }
+
+                $paymentData['needs_refund'] = true;
+                $paymentData['refund_failure_reason'] = 'Automatic refund of late payment failed; manual refund required.';
+                $order->payment_data = $paymentData;
+                $order->save();
+
+                OrderStatusHistory::create([
+                    'order_id' => $order->id,
+                    'from_status' => 'cancelled',
+                    'to_status' => 'cancelled',
+                    'note' => "Late payment {$paymentId} received after order cancellation/expiry; automatic refund failed — manual refund retry flagged.",
+                ]);
+
+                $this->auditService->log(
+                    action: 'order.late_payment_needs_refund',
+                    actorType: 'system',
+                    targetType: 'order',
+                    targetId: $order->id,
+                    metadata: ['order_number' => $order->order_number, 'payment_id' => $paymentId]
+                );
+
+                return ['outcome' => 'late_payment_needs_refund', 'order' => $order];
+            }
+
+            $this->auditService->log(
+                action: 'payment.replay_rejected',
+                actorType: 'system',
+                targetType: 'order',
+                targetId: $order->id,
+                metadata: [
+                    'order_number' => $order->order_number,
+                    'status' => $order->status,
+                    'payment_status' => $order->payment_status,
+                    'payment_id' => $paymentId,
+                ]
+            );
+
+            return ['outcome' => 'invalid_state', 'order' => $order];
+        });
+    }
+
+    public function cancelOrder(
+        Order $order,
+        ?User $user = null,
+        ?string $reason = null,
+        ?AdminUser $admin = null,
+        bool $allowProcessing = false
+    ): bool {
+        return DB::transaction(function () use ($order, $user, $reason, $admin, $allowProcessing) {
             $locked = Order::with('items')
                 ->where('id', $order->id)
                 ->lockForUpdate()
                 ->first();
 
-            if (!$locked || !$locked->isCancellable()) {
+            if (!$locked) {
+                return false;
+            }
+
+            $cancellable = $allowProcessing
+                ? in_array($locked->status, ['pending', 'confirmed', 'processing'], true)
+                : $locked->isCancellable();
+
+            if (!$cancellable) {
                 return false;
             }
 
@@ -273,27 +491,37 @@ class OrderService
 
             if ($locked->payment_status === 'paid' && $locked->razorpay_payment_id) {
                 $refundId = $this->paymentService->refundPayment($locked->razorpay_payment_id, (float) $locked->total);
+                $paymentData = is_array($locked->payment_data) ? $locked->payment_data : [];
+
                 if ($refundId) {
                     $locked->payment_status = 'refunded';
                     $locked->refund_id = $refundId;
                     $locked->refunded_at = now();
+                    $paymentData['needs_refund'] = false;
+                    unset($paymentData['refund_failure_reason']);
+                    $locked->payment_data = $paymentData;
                     $locked->save();
 
                     $this->auditService->log(
                         action: 'order.refunded',
-                        actorType: $user ? 'user' : 'system',
-                        actorId: $user?->id,
-                        actorEmail: $user?->email,
+                        actorType: $admin ? 'admin' : ($user ? 'user' : 'system'),
+                        actorId: $admin?->id ?? $user?->id,
+                        actorEmail: $admin?->email ?? $user?->email,
                         targetType: 'order',
                         targetId: $locked->id,
                         metadata: ['order_number' => $locked->order_number, 'refund_id' => $refundId]
                     );
                 } else {
+                    $paymentData['needs_refund'] = true;
+                    $paymentData['refund_failure_reason'] = 'Gateway refund call failed during cancellation.';
+                    $locked->payment_data = $paymentData;
+                    $locked->save();
+
                     $this->auditService->log(
                         action: 'order.refund_failed',
-                        actorType: $user ? 'user' : 'system',
-                        actorId: $user?->id,
-                        actorEmail: $user?->email,
+                        actorType: $admin ? 'admin' : ($user ? 'user' : 'system'),
+                        actorId: $admin?->id ?? $user?->id,
+                        actorEmail: $admin?->email ?? $user?->email,
                         targetType: 'order',
                         targetId: $locked->id,
                         metadata: ['order_number' => $locked->order_number]
@@ -306,10 +534,233 @@ class OrderService
                 'from_status' => $fromStatus,
                 'to_status' => 'cancelled',
                 'note' => $reason ?: 'Cancelled by customer request.',
+                'admin_user_id' => $admin?->id,
             ]);
 
             return true;
         });
+    }
+
+    public function adminTransitionStatus(
+        Order $order,
+        string $toStatus,
+        AdminUser $admin,
+        ?string $note = null,
+        ?Request $request = null
+    ): Order {
+        if ($toStatus === 'refunded') {
+            throw ValidationException::withMessages([
+                'status' => ['Refund status cannot be set manually without a confirmed gateway refund. Cancel the order or use Retry Refund.'],
+            ]);
+        }
+
+        return DB::transaction(function () use ($order, $toStatus, $admin, $note, $request) {
+            /** @var Order $locked */
+            $locked = Order::where('id', $order->id)->lockForUpdate()->firstOrFail();
+            $fromStatus = $locked->status;
+
+            $allowed = self::ALLOWED_ADMIN_TRANSITIONS[$fromStatus] ?? [];
+            if (!in_array($toStatus, $allowed, true)) {
+                throw ValidationException::withMessages([
+                    'status' => ["Transition from '{$fromStatus}' to '{$toStatus}' is not allowed."],
+                ]);
+            }
+
+            if ($toStatus === 'cancelled') {
+                $cancelled = $this->cancelOrder(
+                    $locked,
+                    null,
+                    $note ?: 'Cancelled by administrator.',
+                    $admin,
+                    true
+                );
+
+                if (!$cancelled) {
+                    throw ValidationException::withMessages([
+                        'status' => ["Order cannot be cancelled from status '{$fromStatus}'."],
+                    ]);
+                }
+
+                $this->auditService->log(
+                    action: 'order.status.cancelled',
+                    actorType: 'admin',
+                    actorId: $admin->id,
+                    actorEmail: $admin->email,
+                    targetType: 'order',
+                    targetId: $locked->id,
+                    metadata: ['from' => $fromStatus, 'to' => 'cancelled'],
+                    request: $request
+                );
+
+                return $locked->fresh(['items', 'statusHistories', 'user:id,name,email']);
+            }
+
+            $locked->status = $toStatus;
+            if ($toStatus === 'shipped' && !$locked->shipped_at) {
+                $locked->shipped_at = now();
+            }
+            if ($toStatus === 'delivered' && !$locked->delivered_at) {
+                $locked->delivered_at = now();
+            }
+            if ($toStatus === 'confirmed' && !$locked->confirmed_at) {
+                $locked->confirmed_at = now();
+            }
+            $locked->save();
+
+            OrderStatusHistory::create([
+                'order_id' => $locked->id,
+                'from_status' => $fromStatus,
+                'to_status' => $toStatus,
+                'note' => $note ?: 'Status updated by administrator.',
+                'admin_user_id' => $admin->id,
+            ]);
+
+            $this->auditService->log(
+                action: 'order.status.updated',
+                actorType: 'admin',
+                actorId: $admin->id,
+                actorEmail: $admin->email,
+                targetType: 'order',
+                targetId: $locked->id,
+                metadata: ['from' => $fromStatus, 'to' => $toStatus],
+                request: $request
+            );
+
+            return $locked->fresh(['items', 'statusHistories', 'user:id,name,email']);
+        });
+    }
+
+    public function retryRefund(Order $order, AdminUser $admin, ?Request $request = null): Order
+    {
+        return DB::transaction(function () use ($order, $admin, $request) {
+            /** @var Order $locked */
+            $locked = Order::where('id', $order->id)->lockForUpdate()->firstOrFail();
+
+            if ($locked->payment_status === 'refunded') {
+                throw ValidationException::withMessages([
+                    'refund' => ['This order has already been refunded.'],
+                ]);
+            }
+
+            $paymentId = $locked->razorpay_payment_id ?: ($locked->payment_data['late_payment_id'] ?? null);
+            $needsRefund = !empty($locked->payment_data['needs_refund']);
+
+            if (!$paymentId || ($locked->payment_status !== 'paid' && !$needsRefund)) {
+                throw ValidationException::withMessages([
+                    'refund' => ['No refundable online payment is recorded for this order.'],
+                ]);
+            }
+
+            $refundId = $this->paymentService->refundPayment($paymentId, (float) $locked->total);
+            if (!$refundId) {
+                $paymentData = is_array($locked->payment_data) ? $locked->payment_data : [];
+                $paymentData['needs_refund'] = true;
+                $paymentData['refund_failure_reason'] = 'Manual refund retry failed at payment gateway.';
+                $locked->payment_data = $paymentData;
+                $locked->save();
+
+                $this->auditService->log(
+                    action: 'order.refund_retry_failed',
+                    actorType: 'admin',
+                    actorId: $admin->id,
+                    actorEmail: $admin->email,
+                    targetType: 'order',
+                    targetId: $locked->id,
+                    metadata: ['order_number' => $locked->order_number, 'payment_id' => $paymentId],
+                    request: $request
+                );
+
+                throw ValidationException::withMessages([
+                    'refund' => ['Razorpay refund call failed. Please verify gateway status or try again.'],
+                ]);
+            }
+
+            $paymentData = is_array($locked->payment_data) ? $locked->payment_data : [];
+            $paymentData['needs_refund'] = false;
+            unset($paymentData['refund_failure_reason']);
+
+            $locked->payment_status = 'refunded';
+            $locked->refund_id = $refundId;
+            $locked->refunded_at = now();
+            $locked->payment_data = $paymentData;
+            $locked->save();
+
+            OrderStatusHistory::create([
+                'order_id' => $locked->id,
+                'from_status' => $locked->status,
+                'to_status' => $locked->status,
+                'note' => "Refund completed via administrator retry ({$refundId}).",
+                'admin_user_id' => $admin->id,
+            ]);
+
+            $this->auditService->log(
+                action: 'order.refund_retried',
+                actorType: 'admin',
+                actorId: $admin->id,
+                actorEmail: $admin->email,
+                targetType: 'order',
+                targetId: $locked->id,
+                metadata: ['order_number' => $locked->order_number, 'refund_id' => $refundId],
+                request: $request
+            );
+
+            return $locked->fresh(['items', 'statusHistories', 'user:id,name,email']);
+        });
+    }
+
+    protected function resolveLockedVariation(Product $product, ?int $variationId, bool $lock = true): ?ProductVariation
+    {
+        $hasVariations = $product->variations()->exists();
+
+        if ($hasVariations) {
+            if ($variationId === null) {
+                throw ValidationException::withMessages([
+                    'items' => ["Please select a scale variation for {$product->name}."],
+                ]);
+            }
+
+            $query = $product->variations()->where('id', $variationId);
+            if ($lock) {
+                $query->lockForUpdate();
+            }
+            $variation = $query->first();
+
+            if (!$variation) {
+                throw ValidationException::withMessages([
+                    'items' => ['Selected product variation does not belong to this product.'],
+                ]);
+            }
+
+            return $variation;
+        }
+
+        if ($variationId !== null) {
+            throw ValidationException::withMessages([
+                'items' => ['Selected product variation does not belong to this product.'],
+            ]);
+        }
+
+        return null;
+    }
+
+    protected function calculateCharges(float $subtotal, string $shippingMethod, string $paymentMethod): array
+    {
+        $freeShippingThreshold = (float) $this->settingService->get('free_shipping_threshold', 75.0);
+        $standardShippingFee = (float) $this->settingService->get('shipping_fee_standard', 9.99);
+        $expressShippingFee = (float) $this->settingService->get('shipping_fee_express', 24.99);
+        $codChargeFee = (float) $this->settingService->get('cod_charge', 2.0);
+
+        $shippingCharge = $shippingMethod === 'express'
+            ? $expressShippingFee
+            : ($subtotal >= $freeShippingThreshold ? 0.0 : $standardShippingFee);
+
+        $codCharge = $paymentMethod === 'cod' ? $codChargeFee : 0.0;
+
+        return [
+            'shipping_charge' => $shippingCharge,
+            'cod_charge' => $codCharge,
+            'free_shipping_threshold' => $freeShippingThreshold,
+        ];
     }
 
     public function expireUnpaidOrders(): int

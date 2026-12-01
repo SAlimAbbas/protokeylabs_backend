@@ -8,12 +8,17 @@ class DatabaseSeeder extends Seeder
 {
     public function run(): void
     {
-        $this->call([
+        $seeders = [
             AdminUserSeeder::class,
             SettingsSeeder::class,
             SeriesSeeder::class,
             CategorySeeder::class,
-            ProductSeeder::class,
-        ]);
+        ];
+
+        if (app()->environment('local')) {
+            $seeders[] = ProductSeeder::class;
+        }
+
+        $this->call($seeders);
     }
 }

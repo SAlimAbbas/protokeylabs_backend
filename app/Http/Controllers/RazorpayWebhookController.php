@@ -3,9 +3,9 @@
 namespace App\Http\Controllers;
 
 use App\Models\Order;
-use App\Models\OrderStatusHistory;
 use App\Models\WebhookEvent;
 use App\Services\AuditService;
+use App\Services\OrderService;
 use App\Services\RazorpayPaymentService;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
@@ -16,6 +16,7 @@ class RazorpayWebhookController extends Controller
 {
     public function __construct(
         protected RazorpayPaymentService $paymentService,
+        protected OrderService $orderService,
         protected AuditService $auditService
     ) {}
 
@@ -71,21 +72,30 @@ class RazorpayWebhookController extends Controller
             }
 
             if ($event === 'payment.captured') {
-                $expectedAmountPaise = (int) round(((float) $order->total) * 100);
+                if (($payment['status'] ?? 'captured') !== 'captured') {
+                    return response()->json(['status' => 'payment_not_captured'], 422);
+                }
+
                 $actualAmountPaise = isset($payment['amount']) ? (int) $payment['amount'] : -1;
                 $actualCurrency = strtoupper((string) ($payment['currency'] ?? ''));
 
-                if (
-                    $actualAmountPaise !== $expectedAmountPaise
-                    || $actualCurrency !== $this->paymentService->getCurrency()
-                ) {
+                $result = $this->orderService->applyVerifiedPayment(
+                    orderId: $order->id,
+                    paymentId: (string) ($payment['id'] ?? $order->razorpay_payment_id ?? ''),
+                    signature: null,
+                    amountPaise: $actualAmountPaise,
+                    currency: $actualCurrency,
+                    note: 'Payment captured via Razorpay webhook.'
+                );
+
+                if ($result['outcome'] === 'mismatch') {
                     $this->auditService->log(
                         action: 'webhook.razorpay.amount_mismatch',
                         actorType: 'system',
                         targetType: 'order',
                         targetId: $order->id,
                         metadata: [
-                            'expected_amount' => $expectedAmountPaise,
+                            'expected_amount' => (int) round(((float) $order->total) * 100),
                             'actual_amount' => $actualAmountPaise,
                             'expected_currency' => $this->paymentService->getCurrency(),
                             'actual_currency' => $actualCurrency,
@@ -96,24 +106,11 @@ class RazorpayWebhookController extends Controller
                     return response()->json(['status' => 'amount_mismatch'], 422);
                 }
 
-                if ($order->payment_status !== 'paid') {
-                    $fromStatus = $order->status;
-                    $order->update([
-                        'payment_status' => 'paid',
-                        'status' => 'confirmed',
-                        'razorpay_payment_id' => $payment['id'] ?? $order->razorpay_payment_id,
-                        'confirmed_at' => $order->confirmed_at ?? now(),
-                    ]);
-
-                    OrderStatusHistory::create([
-                        'order_id' => $order->id,
-                        'from_status' => $fromStatus,
-                        'to_status' => 'confirmed',
-                        'note' => 'Payment captured via Razorpay webhook.',
-                    ]);
+                if ($result['outcome'] === 'invalid_state') {
+                    return response()->json(['status' => 'invalid_order_state'], 409);
                 }
             } elseif ($event === 'payment.failed') {
-                if ($order->payment_status !== 'paid') {
+                if ($order->status === 'pending' && $order->payment_status !== 'paid' && $order->payment_status !== 'refunded') {
                     $order->update(['payment_status' => 'failed']);
                 }
             }

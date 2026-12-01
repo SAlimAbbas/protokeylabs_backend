@@ -18,6 +18,7 @@ use App\Models\OrderStatusHistory;
 use App\Models\Product;
 use App\Models\Series;
 use App\Models\User;
+use App\Services\CloudinaryService;
 use App\Services\CouponService;
 use App\Services\GoogleAuthService;
 use App\Services\OrderService;
@@ -36,7 +37,8 @@ class StorefrontApiController extends Controller
         protected OrderService $orderService,
         protected RazorpayPaymentService $razorpayService,
         protected SettingService $settingService,
-        protected GoogleAuthService $googleAuthService
+        protected GoogleAuthService $googleAuthService,
+        protected CloudinaryService $cloudinaryService
     ) {}
 
     public function home(): JsonResponse
@@ -230,6 +232,29 @@ class StorefrontApiController extends Controller
         ]);
     }
 
+    public function quote(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'items' => ['required', 'array', 'min:1', 'max:20'],
+            'items.*.product_id' => ['required', 'integer', 'exists:products,id'],
+            'items.*.variation_id' => ['nullable', 'integer', 'exists:product_variations,id'],
+            'items.*.qty' => ['required', 'integer', 'min:1', 'max:10'],
+            'shipping_method' => ['nullable', 'in:standard,express'],
+            'payment_method' => ['nullable', 'in:razorpay,cod'],
+            'coupon_code' => ['nullable', 'string', 'max:64'],
+            'email' => ['nullable', 'email', 'max:255'],
+            'shipping_email' => ['nullable', 'email', 'max:255'],
+        ]);
+
+        $user = $this->resolveAuthenticatedCustomer($request);
+        $quote = $this->orderService->quoteOrder($validated, $user);
+
+        return response()->json([
+            'success' => true,
+            'quote' => $quote,
+        ]);
+    }
+
     public function checkout(CheckoutRequest $request): JsonResponse
     {
         $user = $this->resolveAuthenticatedCustomer($request);
@@ -316,77 +341,92 @@ class StorefrontApiController extends Controller
             'razorpay_signature' => ['required', 'string', 'max:256'],
         ]);
 
-        return DB::transaction(function () use ($validated) {
-            $order = Order::where('razorpay_order_id', $validated['razorpay_order_id'])
-                ->lockForUpdate()
-                ->first();
+        $order = Order::where('razorpay_order_id', $validated['razorpay_order_id'])->first();
 
-            if (!$order || !hash_equals($order->order_number, $validated['order_number'])) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Order and payment reference mismatch.',
-                ], 422);
-            }
+        if (!$order || !hash_equals($order->order_number, $validated['order_number'])) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Order and payment reference mismatch.',
+            ], 422);
+        }
 
-            if ($order->payment_status === 'paid') {
-                return response()->json([
-                    'success' => true,
-                    'message' => 'Payment already verified.',
-                    'order' => new OrderResource($order->load(['items', 'statusHistories'])),
-                ]);
-            }
-
-            $verified = $this->razorpayService->verifyPaymentSignature(
-                $order->razorpay_order_id,
-                $validated['razorpay_payment_id'],
-                $validated['razorpay_signature']
-            );
-
-            if (!$verified) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Payment signature verification failed.',
-                ], 400);
-            }
-
-            $payment = $this->razorpayService->fetchPayment($validated['razorpay_payment_id']);
-            $expectedAmountPaise = (int) round(((float) $order->total) * 100);
-
-            if (
-                !$payment
-                || ($payment['order_id'] ?? null) !== $order->razorpay_order_id
-                || (int) ($payment['amount'] ?? -1) !== $expectedAmountPaise
-                || strtoupper((string) ($payment['currency'] ?? '')) !== $this->razorpayService->getCurrency()
-                || !(($payment['captured'] ?? false) === true || ($payment['status'] ?? '') === 'captured')
-            ) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Payment details could not be verified with gateway.',
-                ], 422);
-            }
-
-            $fromStatus = $order->status;
-            $order->update([
-                'payment_status' => 'paid',
-                'status' => 'confirmed',
-                'razorpay_payment_id' => $validated['razorpay_payment_id'],
-                'razorpay_signature' => $validated['razorpay_signature'],
-                'confirmed_at' => now(),
-            ]);
-
-            OrderStatusHistory::create([
-                'order_id' => $order->id,
-                'from_status' => $fromStatus,
-                'to_status' => 'confirmed',
-                'note' => 'Online payment verified via Razorpay.',
-            ]);
-
+        if ($order->payment_status === 'paid' && !in_array($order->status, ['cancelled', 'refunded'], true)) {
             return response()->json([
                 'success' => true,
-                'message' => 'Payment verified successfully.',
+                'message' => 'Payment already verified.',
                 'order' => new OrderResource($order->load(['items', 'statusHistories'])),
             ]);
-        });
+        }
+
+        $verified = $this->razorpayService->verifyPaymentSignature(
+            $order->razorpay_order_id,
+            $validated['razorpay_payment_id'],
+            $validated['razorpay_signature']
+        );
+
+        if (!$verified) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Payment signature verification failed.',
+            ], 400);
+        }
+
+        $payment = $this->razorpayService->fetchPayment($validated['razorpay_payment_id']);
+        $expectedAmountPaise = (int) round(((float) $order->total) * 100);
+
+        if (
+            !$payment
+            || ($payment['order_id'] ?? null) !== $order->razorpay_order_id
+            || (int) ($payment['amount'] ?? -1) !== $expectedAmountPaise
+            || strtoupper((string) ($payment['currency'] ?? '')) !== $this->razorpayService->getCurrency()
+            || ($payment['status'] ?? '') !== 'captured'
+        ) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Payment details could not be verified with gateway.',
+            ], 422);
+        }
+
+        $result = $this->orderService->applyVerifiedPayment(
+            orderId: $order->id,
+            paymentId: $validated['razorpay_payment_id'],
+            signature: $validated['razorpay_signature'],
+            amountPaise: (int) $payment['amount'],
+            currency: (string) $payment['currency'],
+            note: 'Online payment verified via Razorpay.'
+        );
+
+        /** @var Order $updatedOrder */
+        $updatedOrder = $result['order']->load(['items', 'statusHistories']);
+
+        if ($result['outcome'] === 'invalid_state') {
+            return response()->json([
+                'success' => false,
+                'message' => 'This order is not in a payable state.',
+            ], 409);
+        }
+
+        if ($result['outcome'] === 'late_payment_refunded') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Your order had already expired or been cancelled. Your payment has been automatically refunded.',
+                'order' => new OrderResource($updatedOrder),
+            ], 409);
+        }
+
+        if ($result['outcome'] === 'late_payment_needs_refund') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Your order had already expired or been cancelled before payment completed. Our team has been notified to process your refund.',
+                'order' => new OrderResource($updatedOrder),
+            ], 409);
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => $result['outcome'] === 'already_paid' ? 'Payment already verified.' : 'Payment verified successfully.',
+            'order' => new OrderResource($updatedOrder),
+        ]);
     }
 
     public function guestOrder(Request $request, string $orderNumber): JsonResponse
@@ -409,8 +449,14 @@ class StorefrontApiController extends Controller
         $imageUrls = [];
         if ($request->hasFile('reference_images')) {
             foreach (array_slice($request->file('reference_images'), 0, 5) as $file) {
-                $path = $file->store('custom-orders', 'local');
-                $imageUrls[] = $path;
+                try {
+                    $imageUrls[] = $this->cloudinaryService->storePrivateImageStripExif($file, 'custom-orders', 'local');
+                } catch (\InvalidArgumentException $e) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => $e->getMessage(),
+                    ], 422);
+                }
             }
         }
 

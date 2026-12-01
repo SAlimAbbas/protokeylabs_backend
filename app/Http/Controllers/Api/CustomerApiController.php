@@ -31,6 +31,8 @@ use Illuminate\Validation\ValidationException;
 
 class CustomerApiController extends Controller
 {
+    private const OAUTH_NONCE_COOKIE = 'pkl_oauth_nonce';
+
     public function __construct(
         protected OrderService $orderService,
         protected GoogleAuthService $googleAuthService
@@ -167,27 +169,42 @@ class CustomerApiController extends Controller
         return response()->json(['success' => true, 'message' => 'Verification link sent.']);
     }
 
-    public function verifyEmail(Request $request, int $id, string $hash): JsonResponse
+    public function verifyEmail(Request $request, int $id, string $hash)
     {
-        $user = User::findOrFail($id);
+        $frontendUrl = rtrim((string) config('services.frontend.url', 'http://localhost:3000'), '/');
+        $user = User::find($id);
+
+        if (!$user) {
+            return redirect()->away($frontendUrl . '/verify-email?verified=0&error=invalid_link');
+        }
 
         $expectedEmail = $user->pending_email ?: $user->email;
         if (!hash_equals(sha1($expectedEmail), $hash)) {
-            return response()->json(['success' => false, 'message' => 'Invalid verification link.'], 403);
+            return redirect()->away($frontendUrl . '/verify-email?verified=0&error=invalid_link');
         }
 
         if (!empty($user->pending_email)) {
+            $emailTaken = User::where('email', $user->pending_email)
+                ->where('id', '!=', $user->id)
+                ->exists();
+
+            if ($emailTaken) {
+                return redirect()->away($frontendUrl . '/verify-email?verified=0&error=email_taken');
+            }
+
             $user->email = $user->pending_email;
             $user->pending_email = null;
+            $user->email_verified_at = now();
+            $user->save();
+
+            return redirect()->away($frontendUrl . '/verify-email?verified=1&changed=1');
         }
 
         if (!$user->hasVerifiedEmail()) {
             $user->markEmailAsVerified();
-        } else {
-            $user->save();
         }
 
-        return response()->json(['success' => true, 'message' => 'Email address verified.']);
+        return redirect()->away($frontendUrl . '/verify-email?verified=1');
     }
 
     // =========================================================================
@@ -222,13 +239,14 @@ class CustomerApiController extends Controller
             ]);
         }
 
-        $authUrl = $this->createGoogleAuthorizationUrl($safeRedirect);
+        $nonce = bin2hex(random_bytes(32));
+        $authUrl = $this->createGoogleAuthorizationUrl($safeRedirect, hash('sha256', $nonce));
 
         return response()->json([
             'success' => true,
             'configured' => true,
             'url' => $authUrl,
-        ]);
+        ])->withCookie($this->makeOAuthNonceCookie($nonce, 10));
     }
 
     public function googleRedirect(Request $request)
@@ -240,10 +258,13 @@ class CustomerApiController extends Controller
             return redirect()->away($frontendUrl . '/auth/callback?error=oauth_unconfigured');
         }
 
-        return redirect()->away($this->createGoogleAuthorizationUrl($safeRedirect));
+        $nonce = bin2hex(random_bytes(32));
+        $authUrl = $this->createGoogleAuthorizationUrl($safeRedirect, hash('sha256', $nonce));
+
+        return redirect()->away($authUrl)->withCookie($this->makeOAuthNonceCookie($nonce, 10));
     }
 
-    protected function createGoogleAuthorizationUrl(string $safeRedirect): string
+    protected function createGoogleAuthorizationUrl(string $safeRedirect, string $nonceHash): string
     {
         $state = Str::random(40);
         $codeVerifier = Str::random(64);
@@ -252,6 +273,7 @@ class CustomerApiController extends Controller
         Cache::put("oauth_state:{$state}", [
             'redirect' => $safeRedirect,
             'code_verifier' => $codeVerifier,
+            'nonce_hash' => $nonceHash,
         ], now()->addMinutes(10));
 
         $redirectUri = config('services.google.redirect');
@@ -280,8 +302,14 @@ class CustomerApiController extends Controller
 
         $stateKey = (string) $request->query('state', '');
         $stateData = $stateKey !== '' ? Cache::pull("oauth_state:{$stateKey}") : null;
+        $cookieNonce = (string) $request->cookie(self::OAUTH_NONCE_COOKIE, '');
 
-        if (!is_array($stateData)) {
+        if (
+            !is_array($stateData)
+            || empty($stateData['nonce_hash'])
+            || $cookieNonce === ''
+            || !hash_equals((string) $stateData['nonce_hash'], hash('sha256', $cookieNonce))
+        ) {
             return redirect()->away($frontendUrl . '/auth/callback?error=invalid_state');
         }
 
@@ -332,7 +360,10 @@ class CustomerApiController extends Controller
             }
 
             $exchangeCode = bin2hex(random_bytes(32));
-            Cache::put("oauth_exchange:{$exchangeCode}", ['user_id' => $user->id], now()->addSeconds(60));
+            Cache::put("oauth_exchange:{$exchangeCode}", [
+                'user_id' => $user->id,
+                'nonce_hash' => $stateData['nonce_hash'],
+            ], now()->addSeconds(60));
 
             return redirect()->away(
                 $frontendUrl . '/auth/callback?code=' . urlencode($exchangeCode) . '&redirect=' . urlencode($safeRedirect)
@@ -351,14 +382,25 @@ class CustomerApiController extends Controller
             'session_wishlist' => ['nullable', 'array'],
         ]);
 
+        $cookieNonce = (string) $request->cookie(self::OAUTH_NONCE_COOKIE, '');
         $payload = Cache::pull('oauth_exchange:' . $validated['code']);
-        if (!is_array($payload) || empty($payload['user_id'])) {
-            return response()->json(['success' => false, 'message' => 'Invalid or expired OAuth exchange code.'], 401);
+        if (
+            !is_array($payload)
+            || empty($payload['user_id'])
+            || empty($payload['nonce_hash'])
+            || $cookieNonce === ''
+            || !hash_equals((string) $payload['nonce_hash'], hash('sha256', $cookieNonce))
+        ) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Invalid, expired, or unverified OAuth exchange code.',
+            ], 401)->withCookie($this->expireOAuthNonceCookie());
         }
 
         $user = User::find($payload['user_id']);
         if (!$user || !$user->is_active) {
-            return response()->json(['success' => false, 'message' => 'Account unavailable.'], 403);
+            return response()->json(['success' => false, 'message' => 'Account unavailable.'], 403)
+                ->withCookie($this->expireOAuthNonceCookie());
         }
 
         if (!empty($validated['session_cart'])) {
@@ -376,7 +418,7 @@ class CustomerApiController extends Controller
             'cart_items' => $this->formatCartItems($user),
             'wishlist_ids' => Wishlist::where('user_id', $user->id)->pluck('product_id')->toArray(),
             'message' => 'Signed in with Google successfully.',
-        ]);
+        ])->withCookie($this->expireOAuthNonceCookie());
     }
 
     public function googleVerify(Request $request): JsonResponse
@@ -562,7 +604,7 @@ class CustomerApiController extends Controller
             'items.*.variation_id' => ['nullable', 'integer'],
         ]);
 
-        $this->mergeCartItems($user, $validated['items']);
+        $this->mergeCartItems($user, $validated['items'], true);
 
         return response()->json([
             'success' => true,
@@ -586,20 +628,19 @@ class CustomerApiController extends Controller
         $product = Product::active()->findOrFail($validated['product_id']);
         $variation = $this->resolveProductVariation(
             $product,
-            $validated['variation_id'] ?? null,
-            $validated['scale'] ?? null
+            isset($validated['variation_id']) ? (int) $validated['variation_id'] : null
         );
 
         $qty = min(10, max(1, (int) ($validated['qty'] ?? 1)));
-        $scale = $variation ? $variation->scale : ($validated['scale'] ?? null);
+        $scale = $variation ? $variation->scale : null;
 
         $existing = CartItem::where('user_id', $user->id)
             ->where('product_id', $product->id)
-            ->where(function ($q) use ($scale) {
-                if ($scale) {
-                    $q->where('scale', $scale);
+            ->where(function ($q) use ($variation) {
+                if ($variation) {
+                    $q->where('variation_id', $variation->id);
                 } else {
-                    $q->whereNull('scale')->orWhere('scale', '');
+                    $q->whereNull('variation_id');
                 }
             })
             ->first();
@@ -872,19 +913,28 @@ class CustomerApiController extends Controller
                 ], 422);
             }
 
+            $emailPendingConflict = User::where('pending_email', $newEmail)
+                ->where('id', '!=', $user->id)
+                ->exists();
+
+            if ($emailPendingConflict) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'That email address is already pending verification on another account.',
+                ], 422);
+            }
+
             $oldEmail = $user->email;
-            $user->email = $newEmail;
-            $user->email_verified_at = null;
-            $user->pending_email = null;
+            $user->pending_email = $newEmail;
             $user->name = $validated['name'];
             $user->phone = $validated['phone'] ?? null;
             $user->save();
 
             try {
                 Mail::raw(
-                    'Hello ' . e($user->name) . ", your ProtoKeyLabs account email was changed to {$newEmail}. If you did not authorize this, contact support immediately.",
+                    'Hello ' . e($user->name) . ", a request was made to change your ProtoKeyLabs account email to {$newEmail}. A verification link has been sent to the new address. If you did not authorize this, contact support immediately.",
                     function ($m) use ($oldEmail) {
-                        $m->to($oldEmail)->subject('ProtoKeyLabs Security Notice: Email Updated');
+                        $m->to($oldEmail)->subject('ProtoKeyLabs Security Notice: Email Change Requested');
                     }
                 );
                 $user->sendEmailVerificationNotification();
@@ -895,7 +945,7 @@ class CustomerApiController extends Controller
             return response()->json([
                 'success' => true,
                 'user' => $this->formatUser($user),
-                'message' => 'Profile updated. Please verify your new email address.',
+                'message' => 'Confirmation link sent to your new email address. Your current email stays active until verified.',
             ]);
         }
 
@@ -1064,38 +1114,74 @@ class CustomerApiController extends Controller
         }
     }
 
+    protected function makeOAuthNonceCookie(string $nonce, int $minutes)
+    {
+        return cookie(
+            name: self::OAUTH_NONCE_COOKIE,
+            value: $nonce,
+            minutes: $minutes,
+            path: '/',
+            domain: config('session.domain'),
+            secure: (bool) config('session.secure', !app()->environment('local', 'testing')),
+            httpOnly: true,
+            raw: false,
+            sameSite: 'lax'
+        );
+    }
+
+    protected function expireOAuthNonceCookie()
+    {
+        return cookie()->forget(
+            name: self::OAUTH_NONCE_COOKIE,
+            path: '/',
+            domain: config('session.domain')
+        );
+    }
+
     protected function formatUser(User $user): array
     {
         return [
             'id' => $user->id,
             'name' => $user->name,
             'email' => $user->email,
+            'pending_email' => $user->pending_email,
             'phone' => $user->phone,
             'avatar' => $user->avatar_url,
             'email_verified' => $user->hasVerifiedEmail(),
         ];
     }
 
-    protected function resolveProductVariation(Product $product, ?int $variationId, ?string $scale)
+    protected function resolveProductVariation(Product $product, ?int $variationId)
     {
-        if ($variationId !== null) {
+        $hasVariations = $product->variations()->exists();
+
+        if ($hasVariations) {
+            if ($variationId === null) {
+                throw ValidationException::withMessages([
+                    'variation_id' => ["Please select a scale variation for {$product->name}."],
+                ]);
+            }
+
             $variation = $product->variations()->where('id', $variationId)->first();
             if (!$variation) {
                 throw ValidationException::withMessages([
                     'variation_id' => ['Selected variation does not belong to this product.'],
                 ]);
             }
+
             return $variation;
         }
 
-        if ($scale !== null && $scale !== '') {
-            return $product->variations()->where('scale', $scale)->first();
+        if ($variationId !== null) {
+            throw ValidationException::withMessages([
+                'variation_id' => ['Selected variation does not belong to this product.'],
+            ]);
         }
 
         return null;
     }
 
-    protected function mergeCartItems(User $user, array $items): void
+    protected function mergeCartItems(User $user, array $items, bool $strict = false): void
     {
         foreach (array_slice($items, 0, 20) as $item) {
             if (empty($item['product_id'])) {
@@ -1107,19 +1193,26 @@ class CustomerApiController extends Controller
             }
 
             $qty = min(10, max(1, (int) ($item['qty'] ?? 1)));
-            $scale = !empty($item['scale']) ? (string) $item['scale'] : null;
             $variationId = !empty($item['variation_id']) ? (int) $item['variation_id'] : null;
 
-            $variation = $this->resolveProductVariation($product, $variationId, $scale);
-            $effectiveScale = $variation ? $variation->scale : $scale;
+            try {
+                $variation = $this->resolveProductVariation($product, $variationId);
+            } catch (ValidationException $e) {
+                if ($strict) {
+                    throw $e;
+                }
+                continue;
+            }
+
+            $effectiveScale = $variation ? $variation->scale : null;
 
             $existing = CartItem::where('user_id', $user->id)
                 ->where('product_id', $product->id)
-                ->where(function ($q) use ($effectiveScale) {
-                    if ($effectiveScale) {
-                        $q->where('scale', $effectiveScale);
+                ->where(function ($q) use ($variation) {
+                    if ($variation) {
+                        $q->where('variation_id', $variation->id);
                     } else {
-                        $q->whereNull('scale')->orWhere('scale', '');
+                        $q->whereNull('variation_id');
                     }
                 })
                 ->first();
@@ -1128,6 +1221,7 @@ class CustomerApiController extends Controller
                 $existing->qty = min(10, max($existing->qty, $qty));
                 if ($variation) {
                     $existing->variation_id = $variation->id;
+                    $existing->scale = $effectiveScale;
                 }
                 $existing->save();
             } else {

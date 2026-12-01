@@ -27,6 +27,7 @@ Route::post('/coupons/validate', [StorefrontApiController::class, 'validateCoupo
     ->middleware('throttle:coupon');
 
 Route::middleware('throttle:checkout')->group(function () {
+    Route::post('/checkout/quote', [StorefrontApiController::class, 'quote']);
     Route::post('/checkout', [StorefrontApiController::class, 'checkout']);
     Route::post('/payment/verify', [StorefrontApiController::class, 'verifyPayment']);
 });
@@ -122,6 +123,7 @@ Route::prefix('admin')->group(function () {
 
         Route::get('/orders', [AdminApiController::class, 'getOrders']);
         Route::put('/orders/{id}/status', [AdminApiController::class, 'updateOrderStatus']);
+        Route::post('/orders/{id}/refund-retry', [AdminApiController::class, 'retryOrderRefund']);
         Route::put('/orders/{id}/tracking', [AdminApiController::class, 'updateOrderTracking']);
 
         Route::get('/customers', [AdminApiController::class, 'getCustomers']);
@@ -138,6 +140,9 @@ Route::prefix('admin')->group(function () {
 
         Route::get('/custom-orders', [AdminApiController::class, 'getCustomOrders']);
         Route::put('/custom-orders/{id}', [AdminApiController::class, 'updateCustomOrder']);
+        Route::get('/custom-orders/{id}/attachments/{index}', [AdminApiController::class, 'getCustomOrderAttachment'])
+            ->whereNumber('id')
+            ->whereNumber('index');
 
         Route::get('/series', [AdminApiController::class, 'getSeries']);
         Route::post('/series', [AdminApiController::class, 'storeSeries']);
