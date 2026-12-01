@@ -8,6 +8,8 @@ use Illuminate\Support\Facades\Crypt;
 
 class SettingService
 {
+    protected array $requestCache = [];
+
     public const ALLOWED_KEYS = [
         'store_name',
         'store_tagline',
@@ -34,27 +36,42 @@ class SettingService
         'google_client_secret',
     ];
 
+    public function flushRequestCache(): void
+    {
+        $this->requestCache = [];
+    }
+
     public function get(string $key, mixed $default = null): mixed
     {
         if (in_array($key, self::SECRET_KEYS, true)) {
             return $default;
         }
 
-        $setting = Setting::where('key', $key)->first();
-        if (!$setting) {
-            return $default;
+        if (array_key_exists($key, $this->requestCache)) {
+            return $this->requestCache[$key] ?? $default;
         }
 
-        $val = $setting->value;
-        if ($setting->is_encrypted || (is_string($val) && str_starts_with($val, 'eyJpdiI'))) {
-            try {
-                return Crypt::decryptString($val);
-            } catch (\Throwable $e) {
-                return $default;
+        $resolved = Cache::remember("setting.{$key}", 300, function () use ($key) {
+            $setting = Setting::where('key', $key)->first();
+            if (!$setting) {
+                return null;
             }
-        }
 
-        return $val ?? $default;
+            $val = $setting->value;
+            if ($setting->is_encrypted || (is_string($val) && str_starts_with($val, 'eyJpdiI'))) {
+                try {
+                    return Crypt::decryptString($val);
+                } catch (\Throwable $e) {
+                    return null;
+                }
+            }
+
+            return $val;
+        });
+
+        $this->requestCache[$key] = $resolved;
+
+        return $resolved ?? $default;
     }
 
     public function set(string $key, mixed $value, string $group = 'general', bool $isEncrypted = false): void
@@ -67,6 +84,7 @@ class SettingService
             ['key' => $key],
             ['value' => $value, 'group' => $group, 'is_encrypted' => $isEncrypted]
         );
+        unset($this->requestCache[$key]);
         Cache::forget("setting.{$key}");
         Cache::forget("settings.group.{$group}");
     }

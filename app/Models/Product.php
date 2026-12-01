@@ -153,19 +153,26 @@ class Product extends Model
 
     public function getAverageRatingAttribute(): float
     {
-        return (float) ($this->reviews()->avg('rating') ?? 5.0);
+        if (array_key_exists('reviews_avg_rating', $this->attributes)) {
+            return (float) ($this->attributes['reviews_avg_rating'] ?? 5.0);
+        }
+
+        if ($this->relationLoaded('reviews')) {
+            return (float) ($this->getRelation('reviews')->avg('rating') ?? 5.0);
+        }
+
+        return 5.0;
     }
 
     public function getPrimaryImageUrlAttribute(): ?string
     {
         $img = $this->relationLoaded('primaryImage')
             ? $this->getRelation('primaryImage')
-            : $this->primaryImage()->first();
+            : null;
 
-        if (!$img) {
-            $img = $this->relationLoaded('images')
-                ? $this->getRelation('images')->first()
-                : $this->images()->first();
+        if (!$img && $this->relationLoaded('images')) {
+            $img = $this->getRelation('images')->firstWhere('is_primary', true)
+                ?? $this->getRelation('images')->first();
         }
 
         return $img?->url;

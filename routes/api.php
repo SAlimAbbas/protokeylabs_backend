@@ -13,7 +13,7 @@ use Illuminate\Support\Facades\Route;
 */
 
 // Public Storefront Endpoints
-Route::middleware('throttle:public-read')->group(function () {
+Route::middleware(['throttle:public-read', 'cache.headers.mode:public'])->group(function () {
     Route::get('/home', [StorefrontApiController::class, 'home']);
     Route::get('/products/{slug}', [StorefrontApiController::class, 'product']);
     Route::get('/series', [StorefrontApiController::class, 'series']);
@@ -21,23 +21,28 @@ Route::middleware('throttle:public-read')->group(function () {
 });
 
 Route::get('/products', [StorefrontApiController::class, 'products'])
-    ->middleware('throttle:search');
+    ->middleware(['throttle:search', 'cache.headers.mode:public']);
 
-Route::post('/coupons/validate', [StorefrontApiController::class, 'validateCoupon'])
-    ->middleware('throttle:coupon');
+Route::post('/products/{slug}/view', [StorefrontApiController::class, 'recordView'])
+    ->middleware('throttle:public-read');
 
-Route::post('/checkout/quote', [StorefrontApiController::class, 'quote'])
-    ->middleware('throttle:checkout-quote');
+Route::middleware('cache.headers.mode:private')->group(function () {
+    Route::post('/coupons/validate', [StorefrontApiController::class, 'validateCoupon'])
+        ->middleware('throttle:coupon');
 
-Route::post('/checkout', [StorefrontApiController::class, 'checkout'])
-    ->middleware('throttle:checkout');
+    Route::post('/checkout/quote', [StorefrontApiController::class, 'quote'])
+        ->middleware('throttle:checkout-quote');
 
-Route::post('/payment/verify', [StorefrontApiController::class, 'verifyPayment'])
-    ->middleware('throttle:payment-verify');
+    Route::post('/checkout', [StorefrontApiController::class, 'checkout'])
+        ->middleware('throttle:checkout');
 
-Route::get('/orders/guest/{orderNumber}', [StorefrontApiController::class, 'guestOrder'])
-    ->middleware(['signed', 'throttle:public-read'])
-    ->name('api.orders.guest');
+    Route::post('/payment/verify', [StorefrontApiController::class, 'verifyPayment'])
+        ->middleware('throttle:payment-verify');
+
+    Route::get('/orders/guest/{orderNumber}', [StorefrontApiController::class, 'guestOrder'])
+        ->middleware(['signed', 'throttle:public-read'])
+        ->name('api.orders.guest');
+});
 
 Route::middleware(['throttle:forms', 'honeypot', 'turnstile'])->group(function () {
     Route::post('/custom-orders', [StorefrontApiController::class, 'customOrder']);
@@ -50,7 +55,7 @@ Route::post('/webhooks/razorpay', [RazorpayWebhookController::class, 'handle'])
     ->name('api.webhook.razorpay');
 
 // Customer Auth & Account Endpoints
-Route::prefix('auth')->group(function () {
+Route::middleware('cache.headers.mode:private')->prefix('auth')->group(function () {
     Route::post('/register', [CustomerApiController::class, 'register'])->middleware(['throttle:register', 'honeypot', 'turnstile']);
     Route::post('/login', [CustomerApiController::class, 'login'])->middleware('throttle:login');
 
@@ -78,7 +83,7 @@ Route::prefix('auth')->group(function () {
     });
 });
 
-Route::middleware(['customer.auth', 'throttle:account'])->prefix('account')->group(function () {
+Route::middleware(['customer.auth', 'throttle:account', 'cache.headers.mode:private'])->prefix('account')->group(function () {
     Route::get('/orders', [CustomerApiController::class, 'orders']);
     Route::get('/orders/{orderNumber}', [CustomerApiController::class, 'order']);
     Route::post('/orders/{orderNumber}/cancel', [CustomerApiController::class, 'cancelOrder']);
@@ -108,7 +113,7 @@ Route::post('/products/{productId}/reviews', [CustomerApiController::class, 'sub
     ->middleware(['customer.auth', 'throttle:review']);
 
 // React Admin Panel Endpoints
-Route::prefix('admin')->group(function () {
+Route::middleware('cache.headers.mode:private')->prefix('admin')->group(function () {
     Route::post('/auth/login', [AdminApiController::class, 'login'])->middleware('throttle:admin-login');
     Route::post('/auth/mfa/verify', [AdminApiController::class, 'verifyMfa'])->middleware('throttle:admin-login');
 

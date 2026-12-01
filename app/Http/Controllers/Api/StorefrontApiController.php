@@ -10,6 +10,8 @@ use App\Http\Resources\CategoryResource;
 use App\Http\Resources\OrderResource;
 use App\Http\Resources\ProductResource;
 use App\Http\Resources\SeriesResource;
+use App\Jobs\IncrementProductViewJob;
+use App\Support\CatalogCache;
 use App\Mail\ContactMessageMail;
 use App\Models\Category;
 use App\Models\ContactMessage;
@@ -28,6 +30,7 @@ use App\Services\SettingService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\URL;
@@ -45,166 +48,207 @@ class StorefrontApiController extends Controller
 
     public function home(): JsonResponse
     {
-        $featuredProducts = Product::with(['series', 'primaryImage', 'images', 'variations'])
-            ->active()
-            ->orderByDesc('is_featured')
-            ->orderBy('sort_order')
-            ->take(12)
-            ->get();
+        $payload = Cache::flexible(CatalogCache::key('home'), [60, 300], function () {
+            $featuredProducts = Product::with(['series', 'primaryImage', 'variations'])
+                ->active()
+                ->orderByDesc('is_featured')
+                ->orderBy('sort_order')
+                ->take(12)
+                ->get();
 
-        $heroProduct = $featuredProducts->firstWhere('is_featured', true) ?? $featuredProducts->first();
+            $heroProduct = $featuredProducts->firstWhere('is_featured', true) ?? $featuredProducts->first();
 
-        $seriesList = Series::withCount(['products' => fn ($q) => $q->active()])
-            ->where('is_active', true)
-            ->orderBy('sort_order')
-            ->get();
+            $seriesList = Series::withCount(['products' => fn ($q) => $q->active()])
+                ->where('is_active', true)
+                ->orderBy('sort_order')
+                ->get();
 
-        return response()->json([
-            'success' => true,
-            'heroProduct' => $heroProduct ? new ProductResource($heroProduct) : null,
-            'featuredProducts' => ProductResource::collection($featuredProducts),
-            'seriesList' => SeriesResource::collection($seriesList),
-            'settings' => [
-                'free_shipping_threshold' => (float) $this->settingService->get('free_shipping_threshold', 75.0),
-                'cod_enabled' => (bool) $this->settingService->get('cod_enabled', true),
-                'online_payment_enabled' => $this->razorpayService->isOnlineEnabled(),
-                'currency' => $this->razorpayService->getCurrency(),
-                'store_name' => $this->settingService->get('store_name', 'ProtoKeyLabs'),
-                'google_configured' => $this->googleAuthService->isConfigured(),
-            ],
-        ]);
+            return [
+                'success' => true,
+                'heroProduct' => $heroProduct ? (new ProductResource($heroProduct))->resolve() : null,
+                'featuredProducts' => ProductResource::collection($featuredProducts)->resolve(),
+                'seriesList' => SeriesResource::collection($seriesList)->resolve(),
+                'settings' => [
+                    'free_shipping_threshold' => (float) $this->settingService->get('free_shipping_threshold', 75.0),
+                    'cod_enabled' => (bool) $this->settingService->get('cod_enabled', true),
+                    'online_payment_enabled' => $this->razorpayService->isOnlineEnabled(),
+                    'currency' => $this->razorpayService->getCurrency(),
+                    'store_name' => $this->settingService->get('store_name', 'ProtoKeyLabs'),
+                    'google_configured' => $this->googleAuthService->isConfigured(),
+                ],
+            ];
+        });
+
+        return response()->json($payload);
     }
 
     public function products(Request $request): JsonResponse
     {
-        $query = Product::with(['series', 'primaryImage', 'images', 'tags', 'variations'])->active();
+        $filterKey = md5(json_encode([
+            'q' => $request->input('q') ?? $request->input('search') ?? $request->input('query'),
+            'ids' => $request->input('ids'),
+            'series' => $request->input('series'),
+            'category' => $request->input('category'),
+            'min_price' => $request->input('min_price'),
+            'max_price' => $request->input('max_price'),
+            'in_stock' => $request->boolean('in_stock'),
+            'on_sale' => $request->boolean('on_sale'),
+            'sort' => $request->input('sort', 'featured'),
+            'page' => max(1, (int) $request->input('page', 1)),
+            'per_page' => min(48, max(1, (int) $request->input('per_page', 12))),
+        ]));
 
-        $rawSearch = $request->input('q') ?? $request->input('search') ?? $request->input('query');
-        if (is_string($rawSearch) && trim($rawSearch) !== '') {
-            $search = mb_substr(trim($rawSearch), 0, 80);
-            $escaped = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $search);
+        $payload = Cache::flexible(CatalogCache::key('products', $filterKey), [30, 120], function () use ($request) {
+            $query = Product::with(['series', 'primaryImage', 'images', 'tags', 'variations'])->active();
 
-            $query->where(function ($q) use ($escaped) {
-                $q->where('name', 'like', "%{$escaped}%")
-                    ->orWhere('short_description', 'like', "%{$escaped}%")
-                    ->orWhere('description', 'like', "%{$escaped}%")
-                    ->orWhereHas('series', fn ($sq) => $sq->where('name', 'like', "%{$escaped}%")->orWhere('slug', 'like', "%{$escaped}%"))
-                    ->orWhereHas('tags', fn ($tq) => $tq->where('name', 'like', "%{$escaped}%"));
-            });
-        }
+            $rawSearch = $request->input('q') ?? $request->input('search') ?? $request->input('query');
+            if (is_string($rawSearch) && trim($rawSearch) !== '') {
+                $search = mb_substr(trim($rawSearch), 0, 80);
+                $escaped = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $search);
 
-        if ($request->filled('ids')) {
-            $rawIds = is_array($request->ids) ? $request->ids : explode(',', (string) $request->ids);
-            $ids = array_slice(array_values(array_filter(array_map('intval', $rawIds), fn ($id) => $id > 0)), 0, 100);
-            if (!empty($ids)) {
-                $query->whereIn('id', $ids);
-            } else {
-                $query->whereRaw('1 = 0');
+                $query->where(function ($q) use ($escaped) {
+                    $q->where('name', 'like', "%{$escaped}%")
+                        ->orWhere('short_description', 'like', "%{$escaped}%")
+                        ->orWhere('description', 'like', "%{$escaped}%")
+                        ->orWhereHas('series', fn ($sq) => $sq->where('name', 'like', "%{$escaped}%")->orWhere('slug', 'like', "%{$escaped}%"))
+                        ->orWhereHas('tags', fn ($tq) => $tq->where('name', 'like', "%{$escaped}%"));
+                });
             }
-        }
 
-        if ($request->filled('series')) {
-            $seriesSlugs = is_array($request->series) ? $request->series : explode(',', (string) $request->series);
-            $seriesSlugs = array_slice(array_filter(array_map('trim', $seriesSlugs)), 0, 20);
-            $query->whereHas('series', fn ($q) => $q->whereIn('slug', $seriesSlugs));
-        }
+            if ($request->filled('ids')) {
+                $rawIds = is_array($request->ids) ? $request->ids : explode(',', (string) $request->ids);
+                $ids = array_slice(array_values(array_filter(array_map('intval', $rawIds), fn ($id) => $id > 0)), 0, 100);
+                if (!empty($ids)) {
+                    $query->whereIn('id', $ids);
+                } else {
+                    $query->whereRaw('1 = 0');
+                }
+            }
 
-        if ($request->filled('category')) {
-            $query->whereHas('category', fn ($q) => $q->where('slug', (string) $request->category));
-        }
+            if ($request->filled('series')) {
+                $seriesSlugs = is_array($request->series) ? $request->series : explode(',', (string) $request->series);
+                $seriesSlugs = array_slice(array_filter(array_map('trim', $seriesSlugs)), 0, 20);
+                $query->whereHas('series', fn ($q) => $q->whereIn('slug', $seriesSlugs));
+            }
 
-        if ($request->filled('min_price') && is_numeric($request->min_price)) {
-            $query->where('price', '>=', max(0, (float) $request->min_price));
-        }
-        if ($request->filled('max_price') && is_numeric($request->max_price)) {
-            $query->where('price', '<=', (float) $request->max_price);
-        }
+            if ($request->filled('category')) {
+                $query->whereHas('category', fn ($q) => $q->where('slug', (string) $request->category));
+            }
 
-        if ($request->boolean('in_stock')) {
-            $query->where('stock_qty', '>', 0);
-        }
+            if ($request->filled('min_price') && is_numeric($request->min_price)) {
+                $query->where('price', '>=', max(0, (float) $request->min_price));
+            }
+            if ($request->filled('max_price') && is_numeric($request->max_price)) {
+                $query->where('price', '<=', (float) $request->max_price);
+            }
 
-        if ($request->boolean('on_sale')) {
-            $query->whereNotNull('compare_price')
-                ->whereColumn('compare_price', '>', 'price');
-        }
+            if ($request->boolean('in_stock')) {
+                $query->where('stock_qty', '>', 0);
+            }
 
-        $sort = $request->input('sort', 'featured');
-        match ($sort) {
-            'price_asc' => $query->orderBy('price', 'asc'),
-            'price_desc' => $query->orderBy('price', 'desc'),
-            'newest' => $query->orderBy('created_at', 'desc'),
-            'rating' => $query->withAvg('reviews', 'rating')->orderByDesc('reviews_avg_rating'),
-            default => $query->orderBy('sort_order')->orderBy('is_featured', 'desc'),
-        };
+            if ($request->boolean('on_sale')) {
+                $query->whereNotNull('compare_price')
+                    ->whereColumn('compare_price', '>', 'price');
+            }
 
-        $perPage = min(48, max(1, (int) $request->input('per_page', 12)));
-        $paginator = $query->paginate($perPage);
+            $sort = $request->input('sort', 'featured');
+            match ($sort) {
+                'price_asc' => $query->orderBy('price', 'asc'),
+                'price_desc' => $query->orderBy('price', 'desc'),
+                'newest' => $query->orderBy('created_at', 'desc'),
+                'rating' => $query->withAvg('reviews', 'rating')->orderByDesc('reviews_avg_rating'),
+                default => $query->orderBy('sort_order')->orderBy('is_featured', 'desc'),
+            };
 
-        $allSeries = Series::withCount(['products' => fn ($q) => $q->active()])
-            ->where('is_active', true)
-            ->orderBy('sort_order')
-            ->get();
+            $perPage = min(48, max(1, (int) $request->input('per_page', 12)));
+            $paginator = $query->paginate($perPage);
 
-        $allCategories = Category::where('is_active', true)->orderBy('sort_order')->get();
+            $allSeries = Series::withCount(['products' => fn ($q) => $q->active()])
+                ->where('is_active', true)
+                ->orderBy('sort_order')
+                ->get();
 
-        return response()->json([
-            'success' => true,
-            'products' => [
-                'data' => ProductResource::collection($paginator->items()),
-                'current_page' => $paginator->currentPage(),
-                'last_page' => $paginator->lastPage(),
-                'per_page' => $paginator->perPage(),
-                'total' => $paginator->total(),
-            ],
-            'series' => SeriesResource::collection($allSeries),
-            'categories' => CategoryResource::collection($allCategories),
-        ]);
+            $allCategories = Category::where('is_active', true)->orderBy('sort_order')->get();
+
+            return [
+                'success' => true,
+                'products' => [
+                    'data' => ProductResource::collection($paginator->items())->resolve(),
+                    'current_page' => $paginator->currentPage(),
+                    'last_page' => $paginator->lastPage(),
+                    'per_page' => $paginator->perPage(),
+                    'total' => $paginator->total(),
+                ],
+                'series' => SeriesResource::collection($allSeries)->resolve(),
+                'categories' => CategoryResource::collection($allCategories)->resolve(),
+            ];
+        });
+
+        return response()->json($payload);
     }
 
     public function product(string $slug): JsonResponse
     {
-        $product = Product::with([
-            'series',
-            'category',
-            'images',
-            'tags',
-            'reviews' => fn ($q) => $q->where('is_approved', true)->latest()->with('user:id,name,avatar'),
-            'variations',
-        ])
-            ->where('slug', $slug)
-            ->active()
-            ->firstOrFail();
+        $payload = Cache::flexible(CatalogCache::key('product', $slug), [60, 300], function () use ($slug) {
+            $product = Product::with([
+                'series',
+                'category',
+                'images',
+                'tags',
+                'reviews' => fn ($q) => $q->where('is_approved', true)->latest()->with('user:id,name,avatar'),
+                'variations',
+            ])
+                ->where('slug', $slug)
+                ->active()
+                ->firstOrFail();
 
-        $relatedProducts = Product::with(['series', 'primaryImage', 'images', 'variations'])
-            ->active()
-            ->where('id', '!=', $product->id)
-            ->when($product->series_id, fn ($q) => $q->where('series_id', $product->series_id))
-            ->take(4)
-            ->get();
+            $relatedProducts = Product::with(['series', 'primaryImage', 'variations'])
+                ->active()
+                ->where('id', '!=', $product->id)
+                ->when($product->series_id, fn ($q) => $q->where('series_id', $product->series_id))
+                ->take(4)
+                ->get();
 
-        return response()->json([
-            'success' => true,
-            'product' => new ProductResource($product),
-            'relatedProducts' => ProductResource::collection($relatedProducts),
-        ]);
+            return [
+                'success' => true,
+                'product' => (new ProductResource($product))->resolve(),
+                'relatedProducts' => ProductResource::collection($relatedProducts)->resolve(),
+            ];
+        });
+
+        return response()->json($payload);
+    }
+
+    public function recordView(string $slug): JsonResponse
+    {
+        IncrementProductViewJob::dispatch($slug);
+
+        return response()->json(['success' => true]);
     }
 
     public function series(): JsonResponse
     {
-        $series = Series::withCount(['products' => fn ($q) => $q->active()])
-            ->where('is_active', true)
-            ->orderBy('sort_order')
-            ->get();
+        $payload = Cache::flexible(CatalogCache::key('series'), [300, 900], function () {
+            $series = Series::withCount(['products' => fn ($q) => $q->active()])
+                ->where('is_active', true)
+                ->orderBy('sort_order')
+                ->get();
 
-        return response()->json(['success' => true, 'series' => SeriesResource::collection($series)]);
+            return ['success' => true, 'series' => SeriesResource::collection($series)->resolve()];
+        });
+
+        return response()->json($payload);
     }
 
     public function categories(): JsonResponse
     {
-        $categories = Category::where('is_active', true)->orderBy('sort_order')->get();
+        $payload = Cache::flexible(CatalogCache::key('categories'), [300, 900], function () {
+            $categories = Category::where('is_active', true)->orderBy('sort_order')->get();
 
-        return response()->json(['success' => true, 'categories' => CategoryResource::collection($categories)]);
+            return ['success' => true, 'categories' => CategoryResource::collection($categories)->resolve()];
+        });
+
+        return response()->json($payload);
     }
 
     public function validateCoupon(Request $request): JsonResponse

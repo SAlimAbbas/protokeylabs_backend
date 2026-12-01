@@ -2,6 +2,16 @@
 
 namespace App\Providers;
 
+use App\Models\Category;
+use App\Models\OrderItem;
+use App\Models\Product;
+use App\Models\ProductImage;
+use App\Models\ProductVariation;
+use App\Models\Review;
+use App\Models\Series;
+use App\Models\Setting;
+use App\Observers\CatalogCacheObserver;
+use App\Services\SettingService;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
@@ -11,11 +21,23 @@ class AppServiceProvider extends ServiceProvider
 {
     public function register(): void
     {
-        //
+        $this->app->scoped(SettingService::class);
     }
 
     public function boot(): void
     {
+        foreach ([
+            Product::class,
+            ProductImage::class,
+            ProductVariation::class,
+            Series::class,
+            Category::class,
+            Review::class,
+            Setting::class,
+            OrderItem::class,
+        ] as $modelClass) {
+            $modelClass::observe(CatalogCacheObserver::class);
+        }
         $json429 = function (Request $request, array $headers) {
             return response()->json([
                 'success' => false,

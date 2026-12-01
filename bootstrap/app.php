@@ -30,6 +30,7 @@ return Application::configure(basePath: dirname(__DIR__))
             'customer.auth' => \App\Http\Middleware\EnsureCustomerAuthenticated::class,
             'honeypot' => \App\Http\Middleware\HoneypotMiddleware::class,
             'turnstile' => \App\Http\Middleware\VerifyTurnstileMiddleware::class,
+            'cache.headers.mode' => \App\Http\Middleware\HttpCacheHeaders::class,
         ]);
 
         $middleware->validateCsrfTokens(except: [
