@@ -26,11 +26,14 @@ Route::get('/products', [StorefrontApiController::class, 'products'])
 Route::post('/coupons/validate', [StorefrontApiController::class, 'validateCoupon'])
     ->middleware('throttle:coupon');
 
-Route::middleware('throttle:checkout')->group(function () {
-    Route::post('/checkout/quote', [StorefrontApiController::class, 'quote']);
-    Route::post('/checkout', [StorefrontApiController::class, 'checkout']);
-    Route::post('/payment/verify', [StorefrontApiController::class, 'verifyPayment']);
-});
+Route::post('/checkout/quote', [StorefrontApiController::class, 'quote'])
+    ->middleware('throttle:checkout-quote');
+
+Route::post('/checkout', [StorefrontApiController::class, 'checkout'])
+    ->middleware('throttle:checkout');
+
+Route::post('/payment/verify', [StorefrontApiController::class, 'verifyPayment'])
+    ->middleware('throttle:payment-verify');
 
 Route::get('/orders/guest/{orderNumber}', [StorefrontApiController::class, 'guestOrder'])
     ->middleware(['signed', 'throttle:public-read'])
@@ -107,10 +110,14 @@ Route::post('/products/{productId}/reviews', [CustomerApiController::class, 'sub
 // React Admin Panel Endpoints
 Route::prefix('admin')->group(function () {
     Route::post('/auth/login', [AdminApiController::class, 'login'])->middleware('throttle:admin-login');
+    Route::post('/auth/mfa/verify', [AdminApiController::class, 'verifyMfa'])->middleware('throttle:admin-login');
 
     Route::middleware(['admin.auth', 'throttle:admin'])->group(function () {
         Route::get('/auth/me', [AdminApiController::class, 'me']);
         Route::post('/auth/logout', [AdminApiController::class, 'logout']);
+        Route::post('/auth/mfa/setup', [AdminApiController::class, 'mfaSetup']);
+        Route::post('/auth/mfa/enable', [AdminApiController::class, 'mfaEnable']);
+        Route::post('/auth/mfa/disable', [AdminApiController::class, 'mfaDisable']);
 
         Route::get('/stats', [AdminApiController::class, 'stats']);
         Route::post('/media/upload', [AdminApiController::class, 'uploadMedia']);

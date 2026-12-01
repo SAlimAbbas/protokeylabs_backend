@@ -1107,10 +1107,11 @@ class CustomerApiController extends Controller
 
     protected function startCustomerSession(Request $request, User $user): void
     {
+        $user->refresh();
         Auth::guard('web')->login($user);
         if ($request->hasSession()) {
             $request->session()->regenerate();
-            $request->session()->put('user_auth_version', (int) $user->auth_version);
+            $request->session()->put('user_auth_version', (int) ($user->auth_version ?: 1));
         }
     }
 

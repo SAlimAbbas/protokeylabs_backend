@@ -513,20 +513,27 @@ class Phase1ReviewFixesTest extends TestCase
     {
         $admin = $this->makeAdmin('real-admin@protokeylab.com');
 
-        // 5 wrong attempts on same email from alternating IPs triggers account lockout (429) on 6th attempt
+        // 5 wrong attempts on same (email + IP) locks out that IP+email (429), without locking other IPs
         for ($i = 0; $i < 5; $i++) {
-            $this->withServerVariables(['REMOTE_ADDR' => "198.51.100." . (10 + $i)])
+            $this->withServerVariables(['REMOTE_ADDR' => '198.51.100.10'])
                 ->postJson('/api/admin/auth/login', [
                     'email' => $admin->email,
                     'password' => 'WrongPassword123!',
                 ])->assertStatus(401);
         }
 
-        $this->withServerVariables(['REMOTE_ADDR' => '198.51.100.99'])
+        $this->withServerVariables(['REMOTE_ADDR' => '198.51.100.10'])
             ->postJson('/api/admin/auth/login', [
                 'email' => $admin->email,
                 'password' => 'VeryStrongAdminPass#2026!',
             ])->assertStatus(429);
+
+        // Legitimate admin IP stays unlocked
+        $this->withServerVariables(['REMOTE_ADDR' => '198.51.100.99'])
+            ->postJson('/api/admin/auth/login', [
+                'email' => $admin->email,
+                'password' => 'VeryStrongAdminPass#2026!',
+            ])->assertStatus(200);
 
         // Distinct emails from single IP hit per-IP rate limit (20 per 15 min -> 21st hits 429)
         for ($i = 1; $i <= 20; $i++) {

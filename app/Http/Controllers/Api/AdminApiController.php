@@ -27,6 +27,7 @@ use App\Services\GoogleAuthService;
 use App\Services\OrderService;
 use App\Services\RazorpayPaymentService;
 use App\Services\SettingService;
+use App\Services\TotpService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -43,6 +44,7 @@ class AdminApiController extends Controller
         protected RazorpayPaymentService $razorpayService,
         protected GoogleAuthService $googleAuthService,
         protected OrderService $orderService,
+        protected TotpService $totpService,
         protected AuditService $auditService
     ) {}
 
@@ -51,11 +53,13 @@ class AdminApiController extends Controller
         $validated = $request->validate([
             'email' => ['required', 'email'],
             'password' => ['required', 'string'],
+            'code' => ['nullable', 'string', 'max:32'],
         ]);
 
         $email = strtolower(trim($validated['email']));
-        $lockKey = 'admin_login_lock:' . sha1($email);
-        $failKey = 'admin_login_fails:' . sha1($email);
+        $bucket = sha1($email . '|' . $request->ip());
+        $lockKey = 'admin_login_lock:' . $bucket;
+        $failKey = 'admin_login_fails:' . $bucket;
 
         if (Cache::has($lockKey)) {
             $this->auditService->log(
@@ -67,7 +71,7 @@ class AdminApiController extends Controller
 
             return response()->json([
                 'success' => false,
-                'message' => 'This administrator account is temporarily locked due to repeated failed attempts. Please try again in 15 minutes.',
+                'message' => 'Too many failed attempts from this IP for this account. Please try again in 15 minutes.',
             ], 429);
         }
 
@@ -97,10 +101,211 @@ class AdminApiController extends Controller
         Cache::forget($failKey);
         Cache::forget($lockKey);
 
+        if ($admin->mfa_enabled && !empty($admin->mfa_secret)) {
+            $code = trim((string) ($validated['code'] ?? ''));
+            if ($code === '') {
+                $mfaToken = bin2hex(random_bytes(32));
+                Cache::put("admin_mfa_challenge:{$mfaToken}", [
+                    'admin_id' => $admin->id,
+                    'ip' => $request->ip(),
+                ], now()->addMinutes(5));
+
+                return response()->json([
+                    'success' => true,
+                    'mfa_required' => true,
+                    'mfa_token' => $mfaToken,
+                    'message' => 'Multi-factor verification required.',
+                ]);
+            }
+
+            if (!$this->verifyAdminMfaCode($admin, $code)) {
+                $this->auditService->log(
+                    action: 'admin.mfa.failed',
+                    actorType: 'admin',
+                    actorId: $admin->id,
+                    actorEmail: $admin->email,
+                    request: $request
+                );
+
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Invalid MFA verification code.',
+                ], 401);
+            }
+        }
+
+        return $this->completeAdminLogin($request, $admin);
+    }
+
+    public function verifyMfa(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'mfa_token' => ['required', 'string', 'max:128'],
+            'code' => ['required', 'string', 'max:32'],
+        ]);
+
+        $challengeKey = 'admin_mfa_challenge:' . $validated['mfa_token'];
+        $challenge = Cache::get($challengeKey);
+
+        if (
+            !is_array($challenge)
+            || empty($challenge['admin_id'])
+            || ($challenge['ip'] ?? null) !== $request->ip()
+        ) {
+            return response()->json([
+                'success' => false,
+                'message' => 'MFA session expired or invalid. Please sign in again.',
+            ], 401);
+        }
+
+        $admin = AdminUser::find($challenge['admin_id']);
+        if (!$admin || !$admin->mfa_enabled || empty($admin->mfa_secret)) {
+            Cache::forget($challengeKey);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'MFA is not active for this administrator.',
+            ], 401);
+        }
+
+        if (!$this->verifyAdminMfaCode($admin, $validated['code'])) {
+            $this->auditService->log(
+                action: 'admin.mfa.failed',
+                actorType: 'admin',
+                actorId: $admin->id,
+                actorEmail: $admin->email,
+                request: $request
+            );
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Invalid MFA verification code.',
+            ], 401);
+        }
+
+        Cache::forget($challengeKey);
+
+        return $this->completeAdminLogin($request, $admin);
+    }
+
+    public function mfaSetup(Request $request): JsonResponse
+    {
+        /** @var AdminUser $admin */
+        $admin = $request->attributes->get('admin_user');
+
+        $secret = $this->totpService->generateSecret();
+        Cache::put("admin_mfa_pending:{$admin->id}", $secret, now()->addMinutes(15));
+
+        return response()->json([
+            'success' => true,
+            'secret' => $secret,
+            'otpauth_uri' => $this->totpService->getProvisioningUri('ProtoKeyLabs Admin', $admin->email, $secret),
+        ]);
+    }
+
+    public function mfaEnable(Request $request): JsonResponse
+    {
+        /** @var AdminUser $admin */
+        $admin = $request->attributes->get('admin_user');
+
+        $validated = $request->validate([
+            'code' => ['required', 'string', 'max:16'],
+        ]);
+
+        $pendingSecret = Cache::get("admin_mfa_pending:{$admin->id}");
+        if (!is_string($pendingSecret) || $pendingSecret === '') {
+            return response()->json([
+                'success' => false,
+                'message' => 'No active MFA setup session found. Start setup again.',
+            ], 422);
+        }
+
+        if (!$this->totpService->verifyCode($pendingSecret, $validated['code'], $admin->id)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Verification code did not match. Ensure device clock is synced.',
+            ], 422);
+        }
+
+        $recoveryCodes = $this->totpService->generateRecoveryCodes(8);
+        $hashedRecoveryCodes = array_map(fn (string $c) => Hash::make($c), $recoveryCodes);
+
+        $admin->forceFill([
+            'mfa_secret' => $pendingSecret,
+            'mfa_enabled' => true,
+            'mfa_recovery_codes' => $hashedRecoveryCodes,
+        ])->save();
+
+        Cache::forget("admin_mfa_pending:{$admin->id}");
+
+        $this->auditService->log(
+            action: 'admin.mfa.enabled',
+            actorType: 'admin',
+            actorId: $admin->id,
+            actorEmail: $admin->email,
+            request: $request
+        );
+
+        return response()->json([
+            'success' => true,
+            'recovery_codes' => $recoveryCodes,
+            'admin' => $this->formatAdmin($admin),
+            'message' => 'Authenticator MFA is now enabled.',
+        ]);
+    }
+
+    public function mfaDisable(Request $request): JsonResponse
+    {
+        /** @var AdminUser $admin */
+        $admin = $request->attributes->get('admin_user');
+
+        $validated = $request->validate([
+            'password' => ['required', 'string'],
+            'code' => ['required', 'string', 'max:32'],
+        ]);
+
+        if (!Hash::check($validated['password'], (string) $admin->password)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Current administrator password is incorrect.',
+            ], 422);
+        }
+
+        if ($admin->mfa_enabled && !$this->verifyAdminMfaCode($admin, $validated['code'])) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Invalid MFA verification code.',
+            ], 422);
+        }
+
+        $admin->forceFill([
+            'mfa_enabled' => false,
+            'mfa_secret' => null,
+            'mfa_recovery_codes' => null,
+        ])->save();
+
+        $this->auditService->log(
+            action: 'admin.mfa.disabled',
+            actorType: 'admin',
+            actorId: $admin->id,
+            actorEmail: $admin->email,
+            request: $request
+        );
+
+        return response()->json([
+            'success' => true,
+            'admin' => $this->formatAdmin($admin),
+            'message' => 'Authenticator MFA has been disabled.',
+        ]);
+    }
+
+    protected function completeAdminLogin(Request $request, AdminUser $admin): JsonResponse
+    {
+        $admin->refresh();
         Auth::guard('admin')->login($admin);
         if ($request->hasSession()) {
             $request->session()->regenerate();
-            $request->session()->put('admin_auth_version', (int) $admin->auth_version);
+            $request->session()->put('admin_auth_version', (int) ($admin->auth_version ?: 1));
         }
 
         $this->auditService->log(
@@ -113,9 +318,33 @@ class AdminApiController extends Controller
 
         return response()->json([
             'success' => true,
+            'mfa_required' => false,
             'admin' => $this->formatAdmin($admin),
             'message' => 'Administrator session initialized.',
         ]);
+    }
+
+    protected function verifyAdminMfaCode(AdminUser $admin, string $rawCode): bool
+    {
+        $clean = strtoupper(preg_replace('/\s+/', '', trim($rawCode)) ?? '');
+        if ($clean === '') {
+            return false;
+        }
+
+        if (!empty($admin->mfa_secret) && $this->totpService->verifyCode((string) $admin->mfa_secret, $clean, $admin->id)) {
+            return true;
+        }
+
+        $codes = is_array($admin->mfa_recovery_codes) ? $admin->mfa_recovery_codes : [];
+        foreach ($codes as $idx => $hashed) {
+            if (is_string($hashed) && Hash::check($clean, $hashed)) {
+                unset($codes[$idx]);
+                $admin->forceFill(['mfa_recovery_codes' => array_values($codes)])->save();
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public function me(Request $request): JsonResponse
@@ -463,40 +692,18 @@ class AdminApiController extends Controller
 
     public function updateOrderTracking(AdminTrackingRequest $request, int $id): JsonResponse
     {
+        /** @var AdminUser $admin */
+        $admin = $request->attributes->get('admin_user');
         $validated = $request->validated();
         $order = Order::findOrFail($id);
 
-        if (in_array($order->status, ['cancelled', 'refunded'], true)) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Cannot attach tracking details to a cancelled or refunded order.',
-            ], 422);
-        }
+        $updated = $this->orderService->attachTracking($order, $validated, $admin, $request);
 
-        $fromStatus = $order->status;
-        $nextStatus = in_array($order->status, ['pending', 'confirmed', 'processing'], true) ? 'shipped' : $order->status;
-
-        $order->update([
-            'shipping_carrier' => $validated['shipping_carrier'],
-            'tracking_number' => $validated['tracking_number'],
-            'tracking_url' => $validated['tracking_url'] ?? null,
-            'status' => $nextStatus,
-            'shipped_at' => $order->shipped_at ?? now(),
+        return response()->json([
+            'success' => true,
+            'order' => $updated,
+            'message' => 'Carrier tracking saved.',
         ]);
-
-        if ($fromStatus !== $nextStatus) {
-            /** @var AdminUser $admin */
-            $admin = $request->attributes->get('admin_user');
-            OrderStatusHistory::create([
-                'order_id' => $order->id,
-                'from_status' => $fromStatus,
-                'to_status' => $nextStatus,
-                'note' => 'Tracking added: ' . $validated['shipping_carrier'] . ' #' . $validated['tracking_number'],
-                'admin_user_id' => $admin->id,
-            ]);
-        }
-
-        return response()->json(['success' => true, 'order' => $order->load(['items', 'statusHistories', 'user:id,name,email']), 'message' => 'Carrier tracking saved.']);
     }
 
     public function getCustomers(Request $request): JsonResponse
@@ -792,6 +999,7 @@ class AdminApiController extends Controller
             'email' => $admin->email,
             'avatar' => $admin->avatar,
             'is_super_admin' => (bool) $admin->is_super_admin,
+            'mfa_enabled' => (bool) $admin->mfa_enabled,
         ];
     }
 }

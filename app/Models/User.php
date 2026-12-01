@@ -15,6 +15,11 @@ class User extends Authenticatable implements MustVerifyEmail
 {
     use HasApiTokens, HasFactory, Notifiable, SoftDeletes;
 
+    protected $attributes = [
+        'auth_version' => 1,
+        'is_active' => true,
+    ];
+
     protected $fillable = [
         'name',
         'email',

@@ -369,81 +369,83 @@ class OrderService
                 return ['outcome' => 'confirmed', 'order' => $order];
             }
 
-            if ($order->status === 'cancelled' && $order->payment_status === 'pending') {
-                $paymentData = is_array($order->payment_data) ? $order->payment_data : [];
-                $paymentData['late_payment_id'] = $paymentId;
+            if ($order->payment_status === 'refunded') {
+                $this->auditService->log(
+                    action: 'payment.replay_rejected',
+                    actorType: 'system',
+                    targetType: 'order',
+                    targetId: $order->id,
+                    metadata: [
+                        'order_number' => $order->order_number,
+                        'status' => $order->status,
+                        'payment_status' => $order->payment_status,
+                        'payment_id' => $paymentId,
+                    ]
+                );
 
-                $order->razorpay_payment_id = $paymentId;
-                if ($signature !== null) {
-                    $order->razorpay_signature = $signature;
-                }
+                return ['outcome' => 'invalid_state', 'order' => $order];
+            }
 
-                $refundId = $this->paymentService->refundPayment($paymentId, (float) $order->total);
+            // Order cannot accept capture (e.g. cancelled/expired with pending or failed payment,
+            // or non-pending unpaid state): always record gateway payment ID and refund or flag it.
+            $paymentData = is_array($order->payment_data) ? $order->payment_data : [];
+            $paymentData['late_payment_id'] = $paymentId;
 
-                if ($refundId) {
-                    $order->payment_status = 'refunded';
-                    $order->refund_id = $refundId;
-                    $order->refunded_at = now();
-                    $paymentData['needs_refund'] = false;
-                    unset($paymentData['refund_failure_reason']);
-                    $order->payment_data = $paymentData;
-                    $order->save();
+            $order->razorpay_payment_id = $paymentId;
+            if ($signature !== null) {
+                $order->razorpay_signature = $signature;
+            }
 
-                    OrderStatusHistory::create([
-                        'order_id' => $order->id,
-                        'from_status' => 'cancelled',
-                        'to_status' => 'cancelled',
-                        'note' => "Late payment {$paymentId} received after order cancellation/expiry and automatically refunded ({$refundId}).",
-                    ]);
+            $refundId = $this->paymentService->refundPayment($paymentId, (float) $order->total);
 
-                    $this->auditService->log(
-                        action: 'order.late_payment_refunded',
-                        actorType: 'system',
-                        targetType: 'order',
-                        targetId: $order->id,
-                        metadata: ['order_number' => $order->order_number, 'payment_id' => $paymentId, 'refund_id' => $refundId]
-                    );
-
-                    return ['outcome' => 'late_payment_refunded', 'order' => $order];
-                }
-
-                $paymentData['needs_refund'] = true;
-                $paymentData['refund_failure_reason'] = 'Automatic refund of late payment failed; manual refund required.';
+            if ($refundId) {
+                $order->payment_status = 'refunded';
+                $order->refund_id = $refundId;
+                $order->refunded_at = now();
+                $paymentData['needs_refund'] = false;
+                unset($paymentData['refund_failure_reason']);
                 $order->payment_data = $paymentData;
                 $order->save();
 
                 OrderStatusHistory::create([
                     'order_id' => $order->id,
-                    'from_status' => 'cancelled',
-                    'to_status' => 'cancelled',
-                    'note' => "Late payment {$paymentId} received after order cancellation/expiry; automatic refund failed — manual refund retry flagged.",
+                    'from_status' => $order->status,
+                    'to_status' => $order->status,
+                    'note' => "Captured payment {$paymentId} could not be applied to {$order->status} order and was automatically refunded ({$refundId}).",
                 ]);
 
                 $this->auditService->log(
-                    action: 'order.late_payment_needs_refund',
+                    action: 'order.late_payment_refunded',
                     actorType: 'system',
                     targetType: 'order',
                     targetId: $order->id,
-                    metadata: ['order_number' => $order->order_number, 'payment_id' => $paymentId]
+                    metadata: ['order_number' => $order->order_number, 'payment_id' => $paymentId, 'refund_id' => $refundId]
                 );
 
-                return ['outcome' => 'late_payment_needs_refund', 'order' => $order];
+                return ['outcome' => 'late_payment_refunded', 'order' => $order];
             }
 
+            $paymentData['needs_refund'] = true;
+            $paymentData['refund_failure_reason'] = 'Automatic refund of unaccepted payment failed; manual refund required.';
+            $order->payment_data = $paymentData;
+            $order->save();
+
+            OrderStatusHistory::create([
+                'order_id' => $order->id,
+                'from_status' => $order->status,
+                'to_status' => $order->status,
+                'note' => "Captured payment {$paymentId} could not be applied to {$order->status} order; automatic refund failed — manual refund retry flagged.",
+            ]);
+
             $this->auditService->log(
-                action: 'payment.replay_rejected',
+                action: 'order.late_payment_needs_refund',
                 actorType: 'system',
                 targetType: 'order',
                 targetId: $order->id,
-                metadata: [
-                    'order_number' => $order->order_number,
-                    'status' => $order->status,
-                    'payment_status' => $order->payment_status,
-                    'payment_id' => $paymentId,
-                ]
+                metadata: ['order_number' => $order->order_number, 'payment_id' => $paymentId]
             );
 
-            return ['outcome' => 'invalid_state', 'order' => $order];
+            return ['outcome' => 'late_payment_needs_refund', 'order' => $order];
         });
     }
 
@@ -559,6 +561,16 @@ class OrderService
             $locked = Order::where('id', $order->id)->lockForUpdate()->firstOrFail();
             $fromStatus = $locked->status;
 
+            if (
+                $locked->payment_method === 'razorpay'
+                && in_array($locked->payment_status, ['pending', 'failed'], true)
+                && $toStatus !== 'cancelled'
+            ) {
+                throw ValidationException::withMessages([
+                    'status' => ['Unpaid online orders can only be cancelled until payment is captured.'],
+                ]);
+            }
+
             $allowed = self::ALLOWED_ADMIN_TRANSITIONS[$fromStatus] ?? [];
             if (!in_array($toStatus, $allowed, true)) {
                 throw ValidationException::withMessages([
@@ -645,9 +657,9 @@ class OrderService
             $paymentId = $locked->razorpay_payment_id ?: ($locked->payment_data['late_payment_id'] ?? null);
             $needsRefund = !empty($locked->payment_data['needs_refund']);
 
-            if (!$paymentId || ($locked->payment_status !== 'paid' && !$needsRefund)) {
+            if (!$paymentId || (!$needsRefund && $locked->status !== 'cancelled')) {
                 throw ValidationException::withMessages([
-                    'refund' => ['No refundable online payment is recorded for this order.'],
+                    'refund' => ['Refund retry is only permitted for cancelled orders or orders flagged for refund recovery.'],
                 ]);
             }
 
@@ -763,10 +775,82 @@ class OrderService
         ];
     }
 
+    public function attachTracking(
+        Order $order,
+        array $trackingData,
+        AdminUser $admin,
+        ?Request $request = null
+    ): Order {
+        return DB::transaction(function () use ($order, $trackingData, $admin, $request) {
+            /** @var Order $locked */
+            $locked = Order::where('id', $order->id)->lockForUpdate()->firstOrFail();
+
+            if (in_array($locked->status, ['cancelled', 'refunded'], true)) {
+                throw ValidationException::withMessages([
+                    'status' => ['Cannot attach tracking details to a cancelled or refunded order.'],
+                ]);
+            }
+
+            if ($locked->payment_method === 'razorpay' && $locked->payment_status !== 'paid') {
+                throw ValidationException::withMessages([
+                    'status' => ['Cannot ship or attach tracking to an unpaid online order.'],
+                ]);
+            }
+
+            $fromStatus = $locked->status;
+            $nextStatus = in_array($fromStatus, ['confirmed', 'processing'], true) ? 'shipped' : $fromStatus;
+
+            if ($nextStatus !== $fromStatus) {
+                $allowed = self::ALLOWED_ADMIN_TRANSITIONS[$fromStatus] ?? [];
+                if (!in_array($nextStatus, $allowed, true)) {
+                    throw ValidationException::withMessages([
+                        'status' => ["Transition from '{$fromStatus}' to '{$nextStatus}' is not allowed."],
+                    ]);
+                }
+            }
+
+            $locked->update([
+                'shipping_carrier' => $trackingData['shipping_carrier'],
+                'tracking_number' => $trackingData['tracking_number'],
+                'tracking_url' => $trackingData['tracking_url'] ?? null,
+                'status' => $nextStatus,
+                'shipped_at' => $locked->shipped_at ?? now(),
+            ]);
+
+            if ($fromStatus !== $nextStatus) {
+                OrderStatusHistory::create([
+                    'order_id' => $locked->id,
+                    'from_status' => $fromStatus,
+                    'to_status' => $nextStatus,
+                    'note' => 'Tracking added: ' . $trackingData['shipping_carrier'] . ' #' . $trackingData['tracking_number'],
+                    'admin_user_id' => $admin->id,
+                ]);
+            }
+
+            $this->auditService->log(
+                action: 'order.tracking.updated',
+                actorType: 'admin',
+                actorId: $admin->id,
+                actorEmail: $admin->email,
+                targetType: 'order',
+                targetId: $locked->id,
+                metadata: [
+                    'from' => $fromStatus,
+                    'to' => $nextStatus,
+                    'carrier' => $trackingData['shipping_carrier'],
+                    'tracking_number' => $trackingData['tracking_number'],
+                ],
+                request: $request
+            );
+
+            return $locked->fresh(['items', 'statusHistories', 'user:id,name,email']);
+        });
+    }
+
     public function expireUnpaidOrders(): int
     {
         $expiredIds = Order::where('status', 'pending')
-            ->where('payment_status', 'pending')
+            ->whereIn('payment_status', ['pending', 'failed'])
             ->where('payment_method', 'razorpay')
             ->whereNotNull('expires_at')
             ->where('expires_at', '<=', now())
@@ -783,7 +867,7 @@ class OrderService
                 if (
                     !$locked
                     || $locked->status !== 'pending'
-                    || $locked->payment_status !== 'pending'
+                    || !in_array($locked->payment_status, ['pending', 'failed'], true)
                     || $locked->expires_at === null
                     || $locked->expires_at->isFuture()
                 ) {

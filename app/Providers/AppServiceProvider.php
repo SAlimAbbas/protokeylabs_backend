@@ -71,9 +71,21 @@ class AppServiceProvider extends ServiceProvider
             ];
         });
 
+        RateLimiter::for('checkout-quote', fn (Request $request) =>
+            Limit::perMinute(30)
+                ->by($request->user()?->id ? 'q_u:' . $request->user()->id : 'q_ip:' . $request->ip())
+                ->response($json429)
+        );
+
         RateLimiter::for('checkout', fn (Request $request) =>
             Limit::perMinutes(10, 10)
                 ->by($request->user()?->id ? 'u:' . $request->user()->id : 'ip:' . $request->ip())
+                ->response($json429)
+        );
+
+        RateLimiter::for('payment-verify', fn (Request $request) =>
+            Limit::perMinutes(10, 20)
+                ->by($request->user()?->id ? 'pv_u:' . $request->user()->id : 'pv_ip:' . $request->ip())
                 ->response($json429)
         );
 
