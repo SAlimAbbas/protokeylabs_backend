@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Order Confirmation — {{ $order->order_number }}</title>
+</head>
+<body style="font-family: Arial, sans-serif; background-color: #0A0A0A; color: #F4F2EE; padding: 24px;">
+    <div style="max-width: 600px; margin: 0 auto; background-color: #121212; border: 1px solid #262626; border-radius: 8px; padding: 24px;">
+        <h1 style="margin: 0 0 8px; color: #E8A03A; font-size: 22px;">Order Confirmed</h1>
+        <p style="margin: 0 0 16px; color: #A09FA8; font-size: 14px;">
+            Hi {{ $order->shipping_name }}, thank you for your order with ProtoKeyLabs.
+        </p>
+
+        <p style="margin: 0 0 16px; font-size: 14px;">
+            <strong>Order Reference:</strong> {{ $order->order_number }}<br>
+            <strong>Payment Method:</strong> {{ strtoupper($order->payment_method) }} ({{ ucfirst($order->payment_status) }})<br>
+            <strong>Status:</strong> {{ ucfirst($order->status) }}
+        </p>
+
+        <table style="width: 100%; border-collapse: collapse; margin-bottom: 16px; font-size: 14px;">
+            <thead>
+                <tr>
+                    <th style="text-align: left; border-bottom: 1px solid #262626; padding: 8px 0; color: #A09FA8;">Item</th>
+                    <th style="text-align: center; border-bottom: 1px solid #262626; padding: 8px 0; color: #A09FA8;">Qty</th>
+                    <th style="text-align: right; border-bottom: 1px solid #262626; padding: 8px 0; color: #A09FA8;">Subtotal</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach ($order->items as $item)
+                <tr>
+                    <td style="padding: 8px 0; border-bottom: 1px solid #1E1E1E;">
+                        {{ $item->product_name }}@if ($item->scale) ({{ $item->scale }} Scale)@endif
+                    </td>
+                    <td style="text-align: center; padding: 8px 0; border-bottom: 1px solid #1E1E1E;">{{ $item->qty }}</td>
+                    <td style="text-align: right; padding: 8px 0; border-bottom: 1px solid #1E1E1E;">${{ number_format((float) $item->subtotal, 2) }}</td>
+                </tr>
+                @endforeach
+            </tbody>
+        </table>
+
+        <p style="margin: 0 0 16px; font-size: 14px; text-align: right;">
+            @if ((float) $order->discount_amount > 0)
+            Discount: -${{ number_format((float) $order->discount_amount, 2) }}<br>
+            @endif
+            Shipping: ${{ number_format((float) $order->shipping_charge, 2) }}<br>
+            @if ((float) $order->cod_charge > 0)
+            COD Handling: ${{ number_format((float) $order->cod_charge, 2) }}<br>
+            @endif
+            <strong style="color: #E8A03A; font-size: 16px;">Total: ${{ number_format((float) $order->total, 2) }}</strong>
+        </p>
+
+        <p style="margin: 0; color: #A09FA8; font-size: 12px;">
+            Shipping to: {{ $order->shipping_address_line1 }}, {{ $order->shipping_city }}, {{ $order->shipping_state }} {{ $order->shipping_pincode }}, {{ $order->shipping_country }}
+        </p>
+    </div>
+</body>
+</html>

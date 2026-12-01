@@ -111,14 +111,19 @@ class Phase1ReviewFixesRound2Test extends TestCase
 
         $registerRes->assertStatus(200)
             ->assertJsonPath('user.email', 'freshcollector@example.com');
+        $this->assertEquals(1, session('user_auth_version'));
+
+        // Clear cached in-memory guard so next request reloads user from DB (fails on 52557b2 where session held 0 vs DB 1)
+        $this->app['auth']->forgetGuards();
 
         $this->withHeaders(['Origin' => 'http://localhost:3000'])
             ->getJson('/api/auth/me')
             ->assertStatus(200)
             ->assertJsonPath('user.email', 'freshcollector@example.com');
 
-        // Also verify brand-new Google user stays signed in via real session
+        // Also verify brand-new Google user stays signed in via real session across reloaded guard
         $this->postJson('/api/auth/logout')->assertStatus(200);
+        $this->app['auth']->forgetGuards();
 
         $googleMock = $this->createMock(GoogleAuthService::class);
         $googleMock->method('verifyIdToken')->willReturn([
@@ -133,6 +138,9 @@ class Phase1ReviewFixesRound2Test extends TestCase
             ->postJson('/api/auth/google', ['credential' => 'valid_id_token'])
             ->assertStatus(200)
             ->assertJsonPath('user.email', 'freshgoogle@example.com');
+        $this->assertEquals(1, session('user_auth_version'));
+
+        $this->app['auth']->forgetGuards();
 
         $this->withHeaders(['Origin' => 'http://localhost:3000'])
             ->getJson('/api/auth/me')
@@ -382,15 +390,20 @@ class Phase1ReviewFixesRound2Test extends TestCase
             ])->assertStatus(200)
             ->assertJsonPath('admin.email', $admin->email);
 
-        // Enroll TOTP MFA as signed-in admin
-        $setupRes = $this->postJson('/api/admin/auth/mfa/setup')->assertStatus(200);
+        // Enroll TOTP MFA as signed-in admin (requires current_password)
+        $setupRes = $this->postJson('/api/admin/auth/mfa/setup', [
+            'current_password' => 'VeryStrongAdminPass#2026!',
+        ])->assertStatus(200);
         $secret = $setupRes->json('secret');
         $this->assertNotEmpty($secret);
 
         $totp = app(TotpService::class);
         $validCode = $totp->generateCode($secret);
 
-        $enableRes = $this->postJson('/api/admin/auth/mfa/enable', ['code' => $validCode])
+        $enableRes = $this->postJson('/api/admin/auth/mfa/enable', [
+            'current_password' => 'VeryStrongAdminPass#2026!',
+            'code' => $validCode,
+        ])
             ->assertStatus(200)
             ->assertJsonPath('admin.mfa_enabled', true);
         $recoveryCodes = $enableRes->json('recovery_codes');

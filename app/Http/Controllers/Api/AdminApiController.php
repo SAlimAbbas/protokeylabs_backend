@@ -102,6 +102,13 @@ class AdminApiController extends Controller
         Cache::forget($lockKey);
 
         if ($admin->mfa_enabled && !empty($admin->mfa_secret)) {
+            if ($this->isAdminMfaLocked($admin)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Too many failed MFA attempts for this administrator account. Please try again in 15 minutes.',
+                ], 429);
+            }
+
             $code = trim((string) ($validated['code'] ?? ''));
             if ($code === '') {
                 $mfaToken = bin2hex(random_bytes(32));
@@ -118,19 +125,8 @@ class AdminApiController extends Controller
                 ]);
             }
 
-            if (!$this->verifyAdminMfaCode($admin, $code)) {
-                $this->auditService->log(
-                    action: 'admin.mfa.failed',
-                    actorType: 'admin',
-                    actorId: $admin->id,
-                    actorEmail: $admin->email,
-                    request: $request
-                );
-
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Invalid MFA verification code.',
-                ], 401);
+            if ($failureResponse = $this->attemptAdminMfaVerification($admin, $code, $request)) {
+                return $failureResponse;
             }
         }
 
@@ -168,19 +164,8 @@ class AdminApiController extends Controller
             ], 401);
         }
 
-        if (!$this->verifyAdminMfaCode($admin, $validated['code'])) {
-            $this->auditService->log(
-                action: 'admin.mfa.failed',
-                actorType: 'admin',
-                actorId: $admin->id,
-                actorEmail: $admin->email,
-                request: $request
-            );
-
-            return response()->json([
-                'success' => false,
-                'message' => 'Invalid MFA verification code.',
-            ], 401);
+        if ($failureResponse = $this->attemptAdminMfaVerification($admin, $validated['code'], $request, $challengeKey)) {
+            return $failureResponse;
         }
 
         Cache::forget($challengeKey);
@@ -193,8 +178,38 @@ class AdminApiController extends Controller
         /** @var AdminUser $admin */
         $admin = $request->attributes->get('admin_user');
 
+        $rules = [
+            'current_password' => ['required', 'string'],
+        ];
+        if ($admin->mfa_enabled && !empty($admin->mfa_secret)) {
+            $rules['current_code'] = ['required', 'string', 'max:32'];
+        }
+        $validated = $request->validate($rules);
+
+        if (!Hash::check($validated['current_password'], (string) $admin->password)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Current administrator password is incorrect.',
+            ], 422);
+        }
+
+        if ($admin->mfa_enabled && !empty($admin->mfa_secret)) {
+            if ($failureResponse = $this->attemptAdminMfaVerification(
+                $admin,
+                (string) ($validated['current_code'] ?? ''),
+                $request,
+                null,
+                422
+            )) {
+                return $failureResponse;
+            }
+        }
+
         $secret = $this->totpService->generateSecret();
-        Cache::put("admin_mfa_pending:{$admin->id}", $secret, now()->addMinutes(15));
+        Cache::put("admin_mfa_pending:{$admin->id}", [
+            'secret' => $secret,
+            'authorized' => true,
+        ], now()->addMinutes(15));
 
         return response()->json([
             'success' => true,
@@ -209,24 +224,44 @@ class AdminApiController extends Controller
         $admin = $request->attributes->get('admin_user');
 
         $validated = $request->validate([
+            'current_password' => ['required', 'string'],
             'code' => ['required', 'string', 'max:16'],
         ]);
 
-        $pendingSecret = Cache::get("admin_mfa_pending:{$admin->id}");
+        if (!Hash::check($validated['current_password'], (string) $admin->password)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Current administrator password is incorrect.',
+            ], 422);
+        }
+
+        $pending = Cache::get("admin_mfa_pending:{$admin->id}");
+        $pendingSecret = is_array($pending) && !empty($pending['authorized']) ? ($pending['secret'] ?? null) : null;
         if (!is_string($pendingSecret) || $pendingSecret === '') {
             return response()->json([
                 'success' => false,
-                'message' => 'No active MFA setup session found. Start setup again.',
+                'message' => 'No authorized MFA setup session found. Start setup again with your password.',
             ], 422);
+        }
+
+        if ($this->isAdminMfaLocked($admin)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Too many failed MFA attempts for this administrator account. Please try again in 15 minutes.',
+            ], 429);
         }
 
         if (!$this->totpService->verifyCode($pendingSecret, $validated['code'], $admin->id)) {
+            $locked = $this->recordFailedMfaAttempt($admin, $request);
             return response()->json([
                 'success' => false,
-                'message' => 'Verification code did not match. Ensure device clock is synced.',
-            ], 422);
+                'message' => $locked
+                    ? 'Too many failed MFA verification attempts for this administrator account.'
+                    : 'Verification code did not match. Ensure device clock is synced.',
+            ], $locked ? 429 : 422);
         }
 
+        $this->clearAdminMfaFailures($admin);
         $recoveryCodes = $this->totpService->generateRecoveryCodes(8);
         $hashedRecoveryCodes = array_map(fn (string $c) => Hash::make($c), $recoveryCodes);
 
@@ -271,11 +306,10 @@ class AdminApiController extends Controller
             ], 422);
         }
 
-        if ($admin->mfa_enabled && !$this->verifyAdminMfaCode($admin, $validated['code'])) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Invalid MFA verification code.',
-            ], 422);
+        if ($admin->mfa_enabled) {
+            if ($failureResponse = $this->attemptAdminMfaVerification($admin, $validated['code'], $request, null, 422)) {
+                return $failureResponse;
+            }
         }
 
         $admin->forceFill([
@@ -322,6 +356,75 @@ class AdminApiController extends Controller
             'admin' => $this->formatAdmin($admin),
             'message' => 'Administrator session initialized.',
         ]);
+    }
+
+    protected function isAdminMfaLocked(AdminUser $admin): bool
+    {
+        return Cache::has("admin_mfa_lock:{$admin->id}");
+    }
+
+    protected function clearAdminMfaFailures(AdminUser $admin): void
+    {
+        Cache::forget("admin_mfa_fails:{$admin->id}");
+        Cache::forget("admin_mfa_lock:{$admin->id}");
+    }
+
+    protected function recordFailedMfaAttempt(AdminUser $admin, Request $request): bool
+    {
+        $failKey = "admin_mfa_fails:{$admin->id}";
+        $failures = ((int) Cache::get($failKey, 0)) + 1;
+        Cache::put($failKey, $failures, now()->addMinutes(15));
+
+        $locked = $failures >= 5;
+        if ($locked) {
+            Cache::put("admin_mfa_lock:{$admin->id}", true, now()->addMinutes(15));
+        }
+
+        $this->auditService->log(
+            action: $locked ? 'admin.mfa.locked' : 'admin.mfa.failed',
+            actorType: 'admin',
+            actorId: $admin->id,
+            actorEmail: $admin->email,
+            metadata: ['failures' => $failures],
+            request: $request
+        );
+
+        return $locked;
+    }
+
+    protected function attemptAdminMfaVerification(
+        AdminUser $admin,
+        string $rawCode,
+        Request $request,
+        ?string $challengeKey = null,
+        int $invalidStatus = 401
+    ): ?JsonResponse {
+        if ($this->isAdminMfaLocked($admin)) {
+            if ($challengeKey) {
+                Cache::forget($challengeKey);
+            }
+            return response()->json([
+                'success' => false,
+                'message' => 'Too many failed MFA attempts for this administrator account. Please try again in 15 minutes.',
+            ], 429);
+        }
+
+        if ($this->verifyAdminMfaCode($admin, $rawCode)) {
+            $this->clearAdminMfaFailures($admin);
+            return null;
+        }
+
+        $locked = $this->recordFailedMfaAttempt($admin, $request);
+        if ($locked && $challengeKey) {
+            Cache::forget($challengeKey);
+        }
+
+        return response()->json([
+            'success' => false,
+            'message' => $locked
+                ? 'Too many failed MFA verification attempts for this administrator account.'
+                : 'Invalid MFA verification code.',
+        ], $locked ? 429 : $invalidStatus);
     }
 
     protected function verifyAdminMfaCode(AdminUser $admin, string $rawCode): bool

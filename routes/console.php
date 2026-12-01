@@ -158,10 +158,25 @@ Artisan::command('app:migrate-custom-order-attachments', function () {
                 }
 
                 if (Storage::disk('public')->exists($path)) {
+                    $sourceBytes = Storage::disk('public')->get($path);
+                    $sourceSha = hash('sha256', (string) $sourceBytes);
+
                     if (!Storage::disk('local')->exists($path)) {
-                        $bytes = Storage::disk('public')->get($path);
-                        Storage::disk('local')->put($path, $bytes);
+                        $written = Storage::disk('local')->put($path, $sourceBytes);
+                        if ($written === false) {
+                            $this->error("Failed writing private copy for {$path}; skipping delete and row update.");
+                            continue 2;
+                        }
                     }
+
+                    $verified = Storage::disk('local')->exists($path)
+                        && hash('sha256', (string) Storage::disk('local')->get($path)) === $sourceSha;
+
+                    if (!$verified) {
+                        $this->error("Private copy verification failed for {$path}; keeping public file intact.");
+                        continue 2;
+                    }
+
                     Storage::disk('public')->delete($path);
                     $movedFiles++;
                     $changed = true;

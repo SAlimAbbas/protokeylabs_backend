@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Mail\OrderConfirmationMail;
 use App\Models\AdminUser;
 use App\Models\Coupon;
 use App\Models\Order;
@@ -12,6 +13,8 @@ use App\Models\ProductVariation;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Validation\ValidationException;
 
 class OrderService
@@ -224,6 +227,10 @@ class OrderService
                     : 'Order initialized awaiting online payment.',
             ]);
 
+            if ($paymentMethod === 'cod') {
+                $this->dispatchOrderConfirmationEmail($order);
+            }
+
             return $order;
         });
     }
@@ -365,6 +372,8 @@ class OrderService
                     'to_status' => 'confirmed',
                     'note' => $note,
                 ]);
+
+                $this->dispatchOrderConfirmationEmail($order);
 
                 return ['outcome' => 'confirmed', 'order' => $order];
             }
@@ -844,6 +853,31 @@ class OrderService
             );
 
             return $locked->fresh(['items', 'statusHistories', 'user:id,name,email']);
+        });
+    }
+
+    protected function dispatchOrderConfirmationEmail(Order $order): void
+    {
+        $order->loadMissing(['user:id,email', 'items']);
+        $recipient = $order->user?->email ?? $order->guest_email;
+        if (!is_string($recipient) || trim($recipient) === '') {
+            return;
+        }
+
+        $email = trim($recipient);
+        $orderId = $order->id;
+
+        DB::afterCommit(function () use ($orderId, $email) {
+            try {
+                $freshOrder = Order::with(['items'])->find($orderId);
+                if ($freshOrder) {
+                    Mail::to($email)->queue(new OrderConfirmationMail($freshOrder));
+                }
+            } catch (\Throwable $e) {
+                Log::warning('Order confirmation mail dispatch failed: ' . $e->getMessage(), [
+                    'order_id' => $orderId,
+                ]);
+            }
         });
     }
 
