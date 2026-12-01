@@ -10,6 +10,7 @@ use App\Http\Requests\AdminSettingsRequest;
 use App\Http\Requests\AdminTrackingRequest;
 use App\Models\AdminUser;
 use App\Models\Category;
+use App\Models\ContactMessage;
 use App\Models\Coupon;
 use App\Models\CustomOrderRequest;
 use App\Models\Order;
@@ -1044,6 +1045,23 @@ class AdminApiController extends Controller
         Category::findOrFail($id)->delete();
 
         return response()->json(['success' => true, 'message' => 'Category deleted.']);
+    }
+
+    public function getContactMessages(Request $request): JsonResponse
+    {
+        $perPage = min(48, max(1, (int) $request->input('per_page', 24)));
+        $messages = ContactMessage::latest()->paginate($perPage);
+
+        return response()->json([
+            'success' => true,
+            'messages' => $messages->items(),
+            'pagination' => [
+                'current_page' => $messages->currentPage(),
+                'last_page' => $messages->lastPage(),
+                'per_page' => $messages->perPage(),
+                'total' => $messages->total(),
+            ],
+        ]);
     }
 
     public function getSettings(): JsonResponse

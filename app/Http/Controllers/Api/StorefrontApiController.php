@@ -10,6 +10,7 @@ use App\Http\Resources\CategoryResource;
 use App\Http\Resources\OrderResource;
 use App\Http\Resources\ProductResource;
 use App\Http\Resources\SeriesResource;
+use App\Mail\ContactMessageMail;
 use App\Models\Category;
 use App\Models\ContactMessage;
 use App\Models\CustomOrderRequest;
@@ -28,6 +29,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\URL;
 
 class StorefrontApiController extends Controller
@@ -120,6 +122,11 @@ class StorefrontApiController extends Controller
 
         if ($request->boolean('in_stock')) {
             $query->where('stock_qty', '>', 0);
+        }
+
+        if ($request->boolean('on_sale')) {
+            $query->whereNotNull('compare_price')
+                ->whereColumn('compare_price', '>', 'price');
         }
 
         $sort = $request->input('sort', 'featured');
@@ -485,13 +492,26 @@ class StorefrontApiController extends Controller
     {
         $validated = $request->validated();
 
-        ContactMessage::create([
+        $contactMessage = ContactMessage::create([
             'name' => $validated['name'],
             'email' => $validated['email'],
             'subject' => $validated['subject'],
             'message' => $validated['message'],
             'ip_address' => $request->ip(),
         ]);
+
+        $recipient = trim((string) $this->settingService->get(
+            'support_email',
+            (string) config('mail.from.address', 'orders@protokeylab.com')
+        ));
+
+        if ($recipient !== '') {
+            try {
+                Mail::to($recipient)->queue(new ContactMessageMail($contactMessage));
+            } catch (\Throwable) {
+                // Contact inquiry is persisted in contact_messages even if mail transport fails
+            }
+        }
 
         return response()->json([
             'success' => true,

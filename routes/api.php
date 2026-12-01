@@ -39,7 +39,7 @@ Route::get('/orders/guest/{orderNumber}', [StorefrontApiController::class, 'gues
     ->middleware(['signed', 'throttle:public-read'])
     ->name('api.orders.guest');
 
-Route::middleware('throttle:forms')->group(function () {
+Route::middleware(['throttle:forms', 'honeypot', 'turnstile'])->group(function () {
     Route::post('/custom-orders', [StorefrontApiController::class, 'customOrder']);
     Route::post('/contact', [StorefrontApiController::class, 'contact']);
 });
@@ -51,10 +51,10 @@ Route::post('/webhooks/razorpay', [RazorpayWebhookController::class, 'handle'])
 
 // Customer Auth & Account Endpoints
 Route::prefix('auth')->group(function () {
-    Route::post('/register', [CustomerApiController::class, 'register'])->middleware('throttle:register');
+    Route::post('/register', [CustomerApiController::class, 'register'])->middleware(['throttle:register', 'honeypot', 'turnstile']);
     Route::post('/login', [CustomerApiController::class, 'login'])->middleware('throttle:login');
 
-    Route::post('/forgot-password', [CustomerApiController::class, 'forgotPassword'])->middleware('throttle:password');
+    Route::post('/forgot-password', [CustomerApiController::class, 'forgotPassword'])->middleware(['throttle:password', 'honeypot', 'turnstile']);
     Route::post('/reset-password', [CustomerApiController::class, 'resetPassword'])->middleware('throttle:password');
 
     Route::get('/email/verify/{id}/{hash}', [CustomerApiController::class, 'verifyEmail'])
@@ -150,6 +150,8 @@ Route::prefix('admin')->group(function () {
         Route::get('/custom-orders/{id}/attachments/{index}', [AdminApiController::class, 'getCustomOrderAttachment'])
             ->whereNumber('id')
             ->whereNumber('index');
+
+        Route::get('/contact-messages', [AdminApiController::class, 'getContactMessages']);
 
         Route::get('/series', [AdminApiController::class, 'getSeries']);
         Route::post('/series', [AdminApiController::class, 'storeSeries']);

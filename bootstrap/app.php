@@ -28,6 +28,8 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->alias([
             'admin.auth' => \App\Http\Middleware\EnsureAdminAuthenticated::class,
             'customer.auth' => \App\Http\Middleware\EnsureCustomerAuthenticated::class,
+            'honeypot' => \App\Http\Middleware\HoneypotMiddleware::class,
+            'turnstile' => \App\Http\Middleware\VerifyTurnstileMiddleware::class,
         ]);
 
         $middleware->validateCsrfTokens(except: [

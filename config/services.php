@@ -48,4 +48,8 @@ return [
         'url' => rtrim((string) env('FRONTEND_URL', 'http://localhost:3000'), '/'),
     ],
 
+    'turnstile' => [
+        'secret' => env('TURNSTILE_SECRET_KEY'),
+    ],
+
 ];
