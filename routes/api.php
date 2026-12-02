@@ -12,16 +12,19 @@ use Illuminate\Support\Facades\Route;
 |--------------------------------------------------------------------------
 */
 
-// Public Storefront Endpoints
-Route::middleware(['throttle:public-read', 'cache.headers.mode:public'])->group(function () {
-    Route::get('/home', [StorefrontApiController::class, 'home']);
-    Route::get('/products/{slug}', [StorefrontApiController::class, 'product']);
-    Route::get('/series', [StorefrontApiController::class, 'series']);
-    Route::get('/categories', [StorefrontApiController::class, 'categories']);
-});
+// Public Storefront Endpoints (stateless: skip Sanctum stateful session/CSRF cookies on CDN-cacheable catalog reads)
+Route::middleware(['throttle:public-read', 'cache.headers.mode:public'])
+    ->withoutMiddleware([\Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class])
+    ->group(function () {
+        Route::get('/home', [StorefrontApiController::class, 'home']);
+        Route::get('/products/{slug}', [StorefrontApiController::class, 'product']);
+        Route::get('/series', [StorefrontApiController::class, 'series']);
+        Route::get('/categories', [StorefrontApiController::class, 'categories']);
+    });
 
 Route::get('/products', [StorefrontApiController::class, 'products'])
-    ->middleware(['throttle:search', 'cache.headers.mode:public']);
+    ->middleware(['throttle:search', 'cache.headers.mode:public'])
+    ->withoutMiddleware([\Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class]);
 
 Route::post('/products/{slug}/view', [StorefrontApiController::class, 'recordView'])
     ->middleware('throttle:public-read');

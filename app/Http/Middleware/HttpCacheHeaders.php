@@ -24,6 +24,7 @@ class HttpCacheHeaders
             $response->headers->set('ETag', $etag);
             $response->headers->set('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=600');
             $response->headers->remove('Pragma');
+            $response->headers->remove('Set-Cookie');
 
             $ifNoneMatch = trim((string) $request->header('If-None-Match', ''));
             if ($ifNoneMatch !== '' && ($ifNoneMatch === $etag || $ifNoneMatch === 'W/' . $etag || trim($ifNoneMatch, '"') === trim($etag, '"'))) {
@@ -32,6 +33,10 @@ class HttpCacheHeaders
             }
 
             return $response;
+        }
+
+        if ($mode === 'public') {
+            $response->headers->remove('Set-Cookie');
         }
 
         $response->headers->set('Cache-Control', 'private, no-store, max-age=0');

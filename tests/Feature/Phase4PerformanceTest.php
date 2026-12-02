@@ -134,4 +134,44 @@ class Phase4PerformanceTest extends TestCase
         $this->assertNull($img);
         $this->assertCount(0, $queries);
     }
+
+    public function test_public_cacheable_catalog_routes_do_not_emit_set_cookie_even_with_stateful_origin(): void
+    {
+        config(['sanctum.stateful' => ['localhost:5173', 'localhost', '127.0.0.1']]);
+
+        Product::create([
+            'name' => 'Cookie Check Statue',
+            'slug' => 'cookie-check-statue',
+            'short_description' => 'Short',
+            'description' => 'Full detail body.',
+            'price' => 3500.00,
+            'sku' => 'PKL-COOK-1',
+            'stock_qty' => 2,
+            'is_active' => true,
+        ]);
+
+        $statefulHeaders = [
+            'Origin' => 'http://localhost:5173',
+            'Referer' => 'http://localhost:5173/shop',
+        ];
+
+        foreach ([
+            '/api/home',
+            '/api/products',
+            '/api/products/cookie-check-statue',
+            '/api/series',
+            '/api/categories',
+        ] as $uri) {
+            $resp = $this->withHeaders($statefulHeaders)->getJson($uri);
+            $resp->assertOk();
+            $this->assertStringContainsString('public', (string) $resp->headers->get('Cache-Control'), "Expected public cache-control on {$uri}");
+            $this->assertFalse($resp->headers->has('Set-Cookie'), "Unexpected Set-Cookie header on {$uri}");
+            $this->assertCount(0, $resp->headers->getCookies(), "Expected zero cookies on {$uri}");
+        }
+
+        // Sanctum CSRF endpoint with the same Origin/Referer still emits stateful cookies cleanly.
+        $csrf = $this->withHeaders($statefulHeaders)->getJson('/sanctum/csrf-cookie');
+        $csrf->assertNoContent();
+        $this->assertNotEmpty($csrf->headers->getCookies());
+    }
 }

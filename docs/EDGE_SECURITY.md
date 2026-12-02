@@ -17,7 +17,8 @@ This document captures the infrastructure and edge controls that complement the 
   - `/api/webhooks/razorpay`: allow Razorpay webhook traffic without interactive JS challenges (signature verified inside `RazorpayWebhookController`).
 
 ## 3. Bot Protection (Turnstile + Honeypot)
-- Configure `TURNSTILE_SECRET_KEY` in production `.env` (and matching `VITE_TURNSTILE_SITE_KEY` in frontend build env if rendering widgets).
+- **Leaving keys unset (default local/staging)**: When `TURNSTILE_SECRET_KEY` is blank on the backend (and `VITE_TURNSTILE_SITE_KEY` is blank on the frontend), `VerifyTurnstileMiddleware` passes requests through and `TurnstileWidget` renders nothing. Do NOT set `TURNSTILE_SECRET_KEY` without also configuring `VITE_TURNSTILE_SITE_KEY`, or protected forms (`/api/auth/register`, `/api/auth/forgot-password`, `/api/custom-orders`, `/api/contact`) will reject submissions missing `turnstile_token`.
+- **Production enforcement**: Set both `TURNSTILE_SECRET_KEY` in backend `.env` and matching `VITE_TURNSTILE_SITE_KEY` in the frontend build env. The frontend renders Cloudflare Turnstile on registration, forgot-password, contact, and custom-order forms and sends `turnstile_token` to the API.
 - `VerifyTurnstileMiddleware` verifies `cf-turnstile-response` / `turnstile_token` server-side against `https://challenges.cloudflare.com/turnstile/v0/siteverify`.
 - `HoneypotMiddleware` silently neutralizes automated submissions filling `_honey` on `/api/auth/register`, `/api/auth/forgot-password`, `/api/custom-orders`, and `/api/contact`.
 
