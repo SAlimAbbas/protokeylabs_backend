@@ -78,7 +78,15 @@ class Product extends Model
 
     public function images(): HasMany
     {
-        return $this->hasMany(ProductImage::class)->orderBy('sort_order');
+        return $this->hasMany(ProductImage::class)->orderByDesc('is_primary')->orderBy('sort_order');
+    }
+
+    public function collections(): BelongsToMany
+    {
+        return $this->belongsToMany(Collection::class, 'collection_product', 'product_id', 'collection_id')
+            ->using(CollectionProduct::class)
+            ->withPivot('position')
+            ->withTimestamps();
     }
 
     public function primaryImage(): HasOne

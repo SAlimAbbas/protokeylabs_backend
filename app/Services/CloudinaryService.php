@@ -12,6 +12,7 @@ class CloudinaryService
         'protokeylabs/products',
         'protokeylabs/series',
         'protokeylabs/banners',
+        'protokeylabs/collections',
         'protokeylabs/custom-orders',
     ];
 

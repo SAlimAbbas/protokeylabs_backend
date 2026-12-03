@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Api\AdminApiController;
+use App\Http\Controllers\Api\AdminHomeContentController;
 use App\Http\Controllers\Api\CustomerApiController;
 use App\Http\Controllers\Api\StorefrontApiController;
 use App\Http\Controllers\RazorpayWebhookController;
@@ -18,6 +19,7 @@ Route::middleware(['throttle:public-read', 'cache.headers.mode:public'])
     ->group(function () {
         Route::get('/home', [StorefrontApiController::class, 'home']);
         Route::get('/products/{slug}', [StorefrontApiController::class, 'product']);
+        Route::get('/collections/{slug}', [StorefrontApiController::class, 'collection']);
         Route::get('/series', [StorefrontApiController::class, 'series']);
         Route::get('/categories', [StorefrontApiController::class, 'categories']);
     });
@@ -171,5 +173,30 @@ Route::middleware('cache.headers.mode:private')->prefix('admin')->group(function
 
         Route::get('/settings', [AdminApiController::class, 'getSettings']);
         Route::post('/settings', [AdminApiController::class, 'updateSettings']);
+
+        // Homepage Customization: Banners, Collections, Sections & FAQs
+        Route::get('/banners', [AdminHomeContentController::class, 'getBanners']);
+        Route::post('/banners/upload', [AdminHomeContentController::class, 'uploadBannerImage']);
+        Route::post('/banners', [AdminHomeContentController::class, 'storeBanner']);
+        Route::post('/banners/reorder', [AdminHomeContentController::class, 'reorderBanners']);
+        Route::put('/banners/{id}', [AdminHomeContentController::class, 'updateBanner'])->whereNumber('id');
+        Route::delete('/banners/{id}', [AdminHomeContentController::class, 'deleteBanner'])->whereNumber('id');
+
+        Route::get('/collections', [AdminHomeContentController::class, 'getCollections']);
+        Route::get('/collections/{id}', [AdminHomeContentController::class, 'showCollection'])->whereNumber('id');
+        Route::post('/collections', [AdminHomeContentController::class, 'storeCollection']);
+        Route::put('/collections/{id}', [AdminHomeContentController::class, 'updateCollection'])->whereNumber('id');
+        Route::delete('/collections/{id}', [AdminHomeContentController::class, 'deleteCollection'])->whereNumber('id');
+
+        Route::get('/home-sections', [AdminHomeContentController::class, 'getHomeSections']);
+        Route::post('/home-sections', [AdminHomeContentController::class, 'storeHomeSection']);
+        Route::post('/home-sections/reorder', [AdminHomeContentController::class, 'reorderHomeSections']);
+        Route::put('/home-sections/{id}', [AdminHomeContentController::class, 'updateHomeSection'])->whereNumber('id');
+        Route::delete('/home-sections/{id}', [AdminHomeContentController::class, 'deleteHomeSection'])->whereNumber('id');
+
+        Route::get('/faqs', [AdminHomeContentController::class, 'getFaqs']);
+        Route::post('/faqs', [AdminHomeContentController::class, 'storeFaq']);
+        Route::put('/faqs/{id}', [AdminHomeContentController::class, 'updateFaq'])->whereNumber('id');
+        Route::delete('/faqs/{id}', [AdminHomeContentController::class, 'deleteFaq'])->whereNumber('id');
     });
 });

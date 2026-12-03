@@ -2,7 +2,12 @@
 
 namespace App\Providers;
 
+use App\Models\Banner;
 use App\Models\Category;
+use App\Models\Collection;
+use App\Models\CollectionProduct;
+use App\Models\Faq;
+use App\Models\HomeSection;
 use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\ProductImage;
@@ -35,6 +40,11 @@ class AppServiceProvider extends ServiceProvider
             Review::class,
             Setting::class,
             OrderItem::class,
+            Banner::class,
+            Collection::class,
+            CollectionProduct::class,
+            HomeSection::class,
+            Faq::class,
         ] as $modelClass) {
             $modelClass::observe(CatalogCacheObserver::class);
         }

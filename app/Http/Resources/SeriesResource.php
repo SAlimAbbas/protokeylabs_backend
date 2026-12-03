@@ -15,7 +15,8 @@ class SeriesResource extends JsonResource
             'slug' => $this->slug,
             'accent_color' => $this->accent_color,
             'description' => $this->description,
-            'banner_image' => $this->banner_image,
+            'cover_image' => $this->cover_image,
+            'banner_image' => $this->banner_image ?? $this->cover_image,
             'products_count' => $this->whenCounted('products'),
         ];
     }

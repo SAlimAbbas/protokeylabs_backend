@@ -14,6 +14,7 @@ use App\Jobs\IncrementProductViewJob;
 use App\Support\CatalogCache;
 use App\Mail\ContactMessageMail;
 use App\Models\Category;
+use App\Models\Collection;
 use App\Models\ContactMessage;
 use App\Models\CustomOrderRequest;
 use App\Models\Order;
@@ -22,8 +23,10 @@ use App\Models\Product;
 use App\Models\Series;
 use App\Models\User;
 use App\Services\CloudinaryService;
+use App\Services\CollectionResolverService;
 use App\Services\CouponService;
 use App\Services\GoogleAuthService;
+use App\Services\HomeSectionService;
 use App\Services\OrderService;
 use App\Services\RazorpayPaymentService;
 use App\Services\SettingService;
@@ -43,31 +46,22 @@ class StorefrontApiController extends Controller
         protected RazorpayPaymentService $razorpayService,
         protected SettingService $settingService,
         protected GoogleAuthService $googleAuthService,
-        protected CloudinaryService $cloudinaryService
+        protected CloudinaryService $cloudinaryService,
+        protected HomeSectionService $homeSectionService,
+        protected CollectionResolverService $collectionResolver
     ) {}
 
     public function home(): JsonResponse
     {
         $payload = Cache::flexible(CatalogCache::key('home'), [60, 300], function () {
-            $featuredProducts = Product::with(['series', 'primaryImage', 'variations'])
-                ->active()
-                ->orderByDesc('is_featured')
-                ->orderBy('sort_order')
-                ->take(12)
-                ->get();
-
-            $heroProduct = $featuredProducts->firstWhere('is_featured', true) ?? $featuredProducts->first();
-
-            $seriesList = Series::withCount(['products' => fn ($q) => $q->active()])
-                ->where('is_active', true)
-                ->orderBy('sort_order')
-                ->get();
+            $home = $this->homeSectionService->buildHomePayload();
 
             return [
                 'success' => true,
-                'heroProduct' => $heroProduct ? (new ProductResource($heroProduct))->resolve() : null,
-                'featuredProducts' => ProductResource::collection($featuredProducts)->resolve(),
-                'seriesList' => SeriesResource::collection($seriesList)->resolve(),
+                'banners' => $home['banners'],
+                'sections' => $home['sections'],
+                'featuredProducts' => $home['featuredProducts'],
+                'seriesList' => $home['seriesList'],
                 'settings' => [
                     'free_shipping_threshold' => (float) $this->settingService->get('free_shipping_threshold', 75.0),
                     'cod_enabled' => (bool) $this->settingService->get('cod_enabled', true),
@@ -202,7 +196,7 @@ class StorefrontApiController extends Controller
                 ->active()
                 ->firstOrFail();
 
-            $relatedProducts = Product::with(['series', 'primaryImage', 'variations'])
+            $relatedProducts = Product::with(['series', 'primaryImage', 'images', 'variations'])
                 ->active()
                 ->where('id', '!=', $product->id)
                 ->when($product->series_id, fn ($q) => $q->where('series_id', $product->series_id))
@@ -246,6 +240,63 @@ class StorefrontApiController extends Controller
             $categories = Category::where('is_active', true)->orderBy('sort_order')->get();
 
             return ['success' => true, 'categories' => CategoryResource::collection($categories)->resolve()];
+        });
+
+        return response()->json($payload);
+    }
+
+    public function collection(Request $request, string $slug): JsonResponse
+    {
+        $cacheKey = CatalogCache::key(
+            'collection:' . $slug,
+            md5(json_encode([
+                'q' => $request->input('q'),
+                'series' => $request->input('series'),
+                'category' => $request->input('category'),
+                'max_price' => $request->input('max_price'),
+                'in_stock' => $request->boolean('in_stock'),
+                'on_sale' => $request->boolean('on_sale'),
+                'sort' => $request->input('sort', 'featured'),
+                'page' => max(1, (int) $request->input('page', 1)),
+                'per_page' => min(48, max(1, (int) $request->input('per_page', 12))),
+            ]))
+        );
+
+        $payload = Cache::flexible($cacheKey, [60, 300], function () use ($request, $slug) {
+            $collection = Collection::where('slug', $slug)
+                ->where('is_active', true)
+                ->firstOrFail();
+
+            $paginator = $this->collectionResolver->paginateCollection($collection, $request);
+
+            $allSeries = Series::withCount(['products' => fn ($q) => $q->active()])
+                ->where('is_active', true)
+                ->orderBy('sort_order')
+                ->get();
+
+            $allCategories = Category::where('is_active', true)->orderBy('sort_order')->get();
+
+            return [
+                'success' => true,
+                'collection' => [
+                    'id' => $collection->id,
+                    'name' => $collection->name,
+                    'slug' => $collection->slug,
+                    'description' => $collection->description,
+                    'cover_image' => $collection->cover_image,
+                    'type' => $collection->type,
+                    'rule' => $collection->rule,
+                ],
+                'products' => [
+                    'data' => ProductResource::collection($paginator->items())->resolve(),
+                    'current_page' => $paginator->currentPage(),
+                    'last_page' => $paginator->lastPage(),
+                    'per_page' => $paginator->perPage(),
+                    'total' => $paginator->total(),
+                ],
+                'series' => SeriesResource::collection($allSeries)->resolve(),
+                'categories' => CategoryResource::collection($allCategories)->resolve(),
+            ];
         });
 
         return response()->json($payload);

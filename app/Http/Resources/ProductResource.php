@@ -14,6 +14,25 @@ class ProductResource extends JsonResource
             $primaryImg = $this->images->firstWhere('is_primary', true)?->url ?? $this->images->first()?->url;
         }
 
+        $isDetail = $this->relationLoaded('reviews');
+        $images = $this->whenLoaded('images', function () use ($isDetail) {
+            if ($isDetail) {
+                return ProductImageResource::collection($this->images);
+            }
+
+            // Card payloads: up to 6 still images sorted primary-first to keep list JSON compact.
+            $cardImages = $this->images
+                ->filter(fn ($img) => ($img->media_type ?? 'image') === 'image')
+                ->sortBy([
+                    ['is_primary', 'desc'],
+                    ['sort_order', 'asc'],
+                ])
+                ->take(6)
+                ->values();
+
+            return ProductImageResource::collection($cardImages);
+        });
+
         return [
             'id' => $this->id,
             'series_id' => $this->series_id,
@@ -21,7 +40,7 @@ class ProductResource extends JsonResource
             'name' => $this->name,
             'slug' => $this->slug,
             'short_description' => $this->short_description,
-            'description' => $this->when($this->relationLoaded('reviews'), $this->description),
+            'description' => $this->when($isDetail, $this->description),
             'price' => (float) $this->price,
             'compare_price' => $this->compare_price !== null ? (float) $this->compare_price : null,
             'sku' => $this->sku,
@@ -35,7 +54,7 @@ class ProductResource extends JsonResource
             'primary_image_url' => $primaryImg,
             'series' => new SeriesResource($this->whenLoaded('series')),
             'category' => new CategoryResource($this->whenLoaded('category')),
-            'images' => ProductImageResource::collection($this->whenLoaded('images')),
+            'images' => $images,
             'variations' => ProductVariationResource::collection($this->whenLoaded('variations')),
             'reviews' => ReviewResource::collection($this->whenLoaded('reviews')),
             'tags' => $this->whenLoaded('tags', fn () => $this->tags->map(fn ($t) => [
