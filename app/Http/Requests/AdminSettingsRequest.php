@@ -25,6 +25,7 @@ class AdminSettingsRequest extends FormRequest
             'cod_charge' => ['sometimes', 'numeric', 'min:0', 'max:10000'],
             'instagram_url' => ['sometimes', 'nullable', 'url', 'max:500', 'starts_with:https://'],
             'etsy_url' => ['sometimes', 'nullable', 'url', 'max:500', 'starts_with:https://'],
+            'materials_and_finish' => ['sometimes', 'nullable', 'string', 'max:20000'],
         ];
     }
 }

@@ -617,4 +617,53 @@ class Phase6HomeTest extends TestCase
             ->assertJsonPath('url', 'https://res.cloudinary.com/demo/image/upload/v1/banner.jpg')
             ->assertJsonPath('width', 1920);
     }
+
+    public function test_rich_text_html_sanitized_and_materials_and_finish_resolved(): void
+    {
+        $admin = $this->makeAdmin();
+        Sanctum::actingAs($admin, ['admin'], 'sanctum');
+
+        $this->postJson('/api/admin/settings', [
+            'materials_and_finish' => '<ul><li>Studio 8K resin<script>alert(1)</script></li></ul><p onclick="evil()">Finish note</p>',
+        ])->assertOk();
+
+        $prodRes = $this->postJson('/api/admin/products', [
+            'name' => 'Goku Ultra',
+            'price' => 450,
+            'short_description' => 'Hand-painted 1/6 statue',
+            'description' => '<p><strong>Sculpted</strong> cleanly</p><script>steal()</script><a href="javascript:alert(1)">bad</a><a href="https://protokeylab.com/guide">guide</a>',
+            'stock_qty' => 4,
+            'is_active' => true,
+        ])->assertOk();
+
+        $slug = $prodRes->json('product.slug');
+        $prodId = $prodRes->json('product.id');
+
+        $detail = $this->getJson("/api/products/{$slug}")->assertOk();
+        $desc = (string) $detail->json('product.description');
+        $defaultMat = (string) $detail->json('default_materials_and_finish');
+
+        $this->assertStringNotContainsString('<script', $desc);
+        $this->assertStringNotContainsString('javascript:', $desc);
+        $this->assertStringContainsString('<strong>Sculpted</strong>', $desc);
+        $this->assertStringContainsString('href="https://protokeylab.com/guide"', $desc);
+        $this->assertStringNotContainsString('<script', $defaultMat);
+        $this->assertStringNotContainsString('onclick', $defaultMat);
+        $this->assertStringContainsString('<li>Studio 8K resin</li>', $defaultMat);
+
+        $this->putJson("/api/admin/products/{$prodId}", [
+            'name' => 'Goku Ultra',
+            'price' => 450,
+            'short_description' => 'Hand-painted 1/6 statue',
+            'description' => '<p><strong>Sculpted</strong> cleanly</p>',
+            'materials_and_finish' => '<ul><li>Custom metallic bronze patina</li></ul><iframe src="https://evil.test"></iframe>',
+            'stock_qty' => 4,
+            'is_active' => true,
+        ])->assertOk();
+
+        $updatedDetail = $this->getJson("/api/products/{$slug}")->assertOk();
+        $customMat = (string) $updatedDetail->json('product.materials_and_finish');
+        $this->assertStringContainsString('Custom metallic bronze patina', $customMat);
+        $this->assertStringNotContainsString('<iframe', $customMat);
+    }
 }

@@ -15,6 +15,7 @@ use App\Models\Series;
 use App\Services\AuditService;
 use App\Services\CloudinaryService;
 use App\Support\CatalogCache;
+use App\Support\HtmlSanitizer;
 use App\Support\SafeLink;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -485,7 +486,7 @@ class AdminHomeContentController extends Controller
                 'regex:/^[a-z0-9-]+$/',
                 Rule::unique('collections', 'slug')->ignore($ignoreId),
             ],
-            'description' => ['nullable', 'string', 'max:2000'],
+            'description' => ['nullable', 'string', 'max:10000'],
             'cover_image' => ['nullable', 'string', 'max:500'],
             'type' => ['required', 'string', Rule::in(Collection::TYPES)],
             'rule' => ['nullable', 'string', Rule::in(Collection::RULES)],
@@ -501,6 +502,10 @@ class AdminHomeContentController extends Controller
             throw ValidationException::withMessages([
                 'cover_image' => ['Cover image must be a valid https:// URL or single-slash path.'],
             ]);
+        }
+
+        if (array_key_exists('description', $validated)) {
+            $validated['description'] = HtmlSanitizer::sanitize($validated['description']);
         }
 
         if (empty($validated['slug'])) {

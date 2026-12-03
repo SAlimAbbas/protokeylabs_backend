@@ -22,6 +22,7 @@ class SettingService
         'cod_charge',
         'instagram_url',
         'etsy_url',
+        'materials_and_finish',
     ];
 
     public const SECRET_KEYS = [

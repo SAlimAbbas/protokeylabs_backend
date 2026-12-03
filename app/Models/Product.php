@@ -21,6 +21,7 @@ class Product extends Model
         'slug',
         'short_description',
         'description',
+        'materials_and_finish',
         'series_id',
         'category_id',
         'price',

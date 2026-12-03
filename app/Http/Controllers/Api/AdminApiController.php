@@ -29,6 +29,8 @@ use App\Services\OrderService;
 use App\Services\RazorpayPaymentService;
 use App\Services\SettingService;
 use App\Services\TotpService;
+use App\Support\CatalogCache;
+use App\Support\HtmlSanitizer;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -591,6 +593,11 @@ class AdminApiController extends Controller
     public function storeProduct(AdminProductRequest $request): JsonResponse
     {
         $validated = $request->validated();
+        $validated['description'] = HtmlSanitizer::sanitize($validated['description'] ?? '') ?? '';
+        if (array_key_exists('materials_and_finish', $validated)) {
+            $sanitizedMaterials = HtmlSanitizer::sanitize($validated['materials_and_finish']);
+            $validated['materials_and_finish'] = $sanitizedMaterials !== '' ? $sanitizedMaterials : null;
+        }
 
         $product = DB::transaction(function () use ($validated) {
             $product = Product::create(collect($validated)->except(['images', 'variations'])->toArray());
@@ -656,6 +663,11 @@ class AdminApiController extends Controller
     {
         $product = Product::findOrFail($id);
         $validated = $request->validated();
+        $validated['description'] = HtmlSanitizer::sanitize($validated['description'] ?? '') ?? '';
+        if (array_key_exists('materials_and_finish', $validated)) {
+            $sanitizedMaterials = HtmlSanitizer::sanitize($validated['materials_and_finish']);
+            $validated['materials_and_finish'] = $sanitizedMaterials !== '' ? $sanitizedMaterials : null;
+        }
 
         DB::transaction(function () use ($product, $validated) {
             $product->update(collect($validated)->except(['images', 'variations'])->toArray());
@@ -1004,9 +1016,12 @@ class AdminApiController extends Controller
         $validated = $request->validate([
             'name' => ['required', 'string', 'max:255'],
             'accent_color' => ['required', 'string', 'max:32'],
-            'description' => ['nullable', 'string', 'max:1000'],
+            'description' => ['nullable', 'string', 'max:10000'],
             'is_active' => ['boolean'],
         ]);
+        if (array_key_exists('description', $validated)) {
+            $validated['description'] = HtmlSanitizer::sanitize($validated['description']);
+        }
 
         $series = Series::create($validated);
 
@@ -1031,9 +1046,12 @@ class AdminApiController extends Controller
     {
         $validated = $request->validate([
             'name' => ['required', 'string', 'max:255'],
-            'description' => ['nullable', 'string', 'max:1000'],
+            'description' => ['nullable', 'string', 'max:10000'],
             'is_active' => ['boolean'],
         ]);
+        if (array_key_exists('description', $validated)) {
+            $validated['description'] = HtmlSanitizer::sanitize($validated['description']);
+        }
 
         $category = Category::create($validated);
 
@@ -1078,6 +1096,10 @@ class AdminApiController extends Controller
             'cod_charge' => (float) $this->settingService->get('cod_charge', 2.0),
             'instagram_url' => $this->settingService->get('instagram_url', ''),
             'etsy_url' => $this->settingService->get('etsy_url', ''),
+            'materials_and_finish' => $this->settingService->get(
+                'materials_and_finish',
+                '<ul><li>Sculpted at 8K UV Resin precision to eliminate visible layer stepping.</li><li>Hand-airbrushed with high-pigment acrylic lacquers and UV-resistant top coat.</li><li>Base features embedded magnetic keyways for effortless assembly without glue.</li></ul>'
+            ),
             'integrations' => [
                 'razorpay_configured' => $this->razorpayService->isConfigured(),
                 'razorpay_online_enabled' => $this->razorpayService->isOnlineEnabled(),
@@ -1097,8 +1119,12 @@ class AdminApiController extends Controller
         $validated = $request->validated();
 
         foreach ($validated as $key => $val) {
+            if ($key === 'materials_and_finish') {
+                $val = HtmlSanitizer::sanitize($val) ?? '';
+            }
             $this->settingService->set($key, is_string($val) ? trim($val) : $val, 'general', false);
         }
+        CatalogCache::bump();
 
         $this->auditService->log(
             action: 'settings.updated',

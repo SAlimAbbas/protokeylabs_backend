@@ -41,6 +41,7 @@ class ProductResource extends JsonResource
             'slug' => $this->slug,
             'short_description' => $this->short_description,
             'description' => $this->when($isDetail, $this->description),
+            'materials_and_finish' => $this->when($isDetail, $this->materials_and_finish),
             'price' => (float) $this->price,
             'compare_price' => $this->compare_price !== null ? (float) $this->compare_price : null,
             'sku' => $this->sku,

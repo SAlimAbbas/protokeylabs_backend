@@ -207,6 +207,10 @@ class StorefrontApiController extends Controller
                 'success' => true,
                 'product' => (new ProductResource($product))->resolve(),
                 'relatedProducts' => ProductResource::collection($relatedProducts)->resolve(),
+                'default_materials_and_finish' => $this->settingService->get(
+                    'materials_and_finish',
+                    '<ul><li>Sculpted at 8K UV Resin precision to eliminate visible layer stepping.</li><li>Hand-airbrushed with high-pigment acrylic lacquers and UV-resistant top coat.</li><li>Base features embedded magnetic keyways for effortless assembly without glue.</li></ul>'
+                ),
             ];
         });
 
