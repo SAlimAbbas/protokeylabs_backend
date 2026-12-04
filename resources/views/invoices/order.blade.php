@@ -94,9 +94,17 @@
         </tr>
         @endif
         <tr class="total-row">
-            <td>Grand Total:</td>
-            <td style="text-align: right; color: #E8A03A;">${{ number_format($order->total, 2) }}</td>
+            <td>Grand Total (USD):</td>
+            <td style="text-align: right; color: #E8A03A;">${{ number_format($order->total, 2) }} USD</td>
         </tr>
+        @if(($order->display_currency ?? 'USD') !== 'USD' && $order->display_total !== null)
+        <tr>
+            <td style="color: #666; font-size: 11px;">Local Equivalent ({{ $order->display_currency }}, FX {{ number_format((float) $order->fx_rate, 4) }}):</td>
+            <td style="text-align: right; color: #555; font-size: 11px;">
+                {{ $order->display_currency }} {{ number_format((float) $order->display_total, in_array($order->display_currency, ['JPY', 'KRW', 'VND', 'ISK', 'CLP', 'PYG', 'UGX', 'RWF']) ? 0 : 2) }}
+            </td>
+        </tr>
+        @endif
     </table>
     <div class="clear"></div>
 

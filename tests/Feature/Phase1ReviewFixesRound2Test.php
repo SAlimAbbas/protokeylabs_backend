@@ -7,6 +7,8 @@ use App\Models\CustomOrderRequest;
 use App\Models\Order;
 use App\Models\Product;
 use App\Models\ProductVariation;
+use App\Models\ShippingZone;
+use App\Models\ShippingZoneCountry;
 use App\Models\User;
 use App\Services\GoogleAuthService;
 use App\Services\RazorpayPaymentService;
@@ -23,6 +25,26 @@ use Tests\TestCase;
 class Phase1ReviewFixesRound2Test extends TestCase
 {
     use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $zone = ShippingZone::create([
+            'name' => 'Domestic Test Zone',
+            'standard_rate_usd' => 9.99,
+            'express_rate_usd' => 24.99,
+            'free_shipping_threshold_usd' => 75.0,
+            'estimated_days_min' => 3,
+            'estimated_days_max' => 7,
+            'cod_allowed' => true,
+            'is_active' => true,
+        ]);
+        ShippingZoneCountry::create([
+            'zone_id' => $zone->id,
+            'country_iso2' => 'IN',
+            'country_name' => 'India',
+        ]);
+    }
 
     protected function makeAdmin(string $email = 'admin2@protokeylab.com'): AdminUser
     {

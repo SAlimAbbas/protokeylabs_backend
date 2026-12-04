@@ -34,17 +34,32 @@ class OrderService
         protected CouponService $couponService,
         protected SettingService $settingService,
         protected RazorpayPaymentService $paymentService,
-        protected AuditService $auditService
+        protected AuditService $auditService,
+        protected ShippingService $shippingService,
+        protected CurrencyRateService $currencyRateService
     ) {}
 
     public function createOrder(array $data, ?User $user = null): Order
     {
         return DB::transaction(function () use ($data, $user) {
             $paymentMethod = $data['payment_method'] ?? 'cod';
+            $shippingMethod = $data['shipping_method'] ?? 'standard';
 
-            if ($paymentMethod === 'cod' && !(bool) $this->settingService->get('cod_enabled', true)) {
+            $shippingPolicy = $this->shippingService->resolveForCountry(
+                (string) ($data['shipping_country'] ?? ''),
+                $data['shipping_country_code'] ?? null
+            );
+
+            $globalCodEnabled = (bool) $this->settingService->get('cod_enabled', true);
+            if ($paymentMethod === 'cod' && (!$globalCodEnabled || !$shippingPolicy['cod_allowed'])) {
                 throw ValidationException::withMessages([
-                    'payment_method' => ['Cash on Delivery is currently disabled.'],
+                    'payment_method' => ['Cash on Delivery is not available for this shipping destination.'],
+                ]);
+            }
+
+            if ($shippingMethod === 'express' && $shippingPolicy['express_rate_usd'] === null) {
+                throw ValidationException::withMessages([
+                    'shipping_method' => ['Express shipping is not available for this shipping destination.'],
                 ]);
             }
 
@@ -177,12 +192,12 @@ class OrderService
             }
 
             // Server-side shipping and COD calculation
-            $shippingMethod = $data['shipping_method'] ?? 'standard';
-            $charges = $this->calculateCharges($subtotal, $shippingMethod, $paymentMethod);
+            $charges = $this->calculateCharges($subtotal, $shippingMethod, $paymentMethod, $shippingPolicy);
             $shippingCharge = $charges['shipping_charge'];
             $codCharge = $charges['cod_charge'];
             $taxAmount = 0.0;
             $total = round(max(0, ($subtotal - $discountAmount) + $shippingCharge + $codCharge + $taxAmount), 2);
+            $fx = $this->currencyRateService->convertUsdAmount($total, $data['display_currency'] ?? null);
 
             $order = Order::create([
                 'user_id' => $user?->id,
@@ -195,6 +210,9 @@ class OrderService
                 'shipping_charge' => $shippingCharge,
                 'tax_amount' => $taxAmount,
                 'total' => $total,
+                'display_currency' => $fx['display_currency'],
+                'fx_rate' => $fx['fx_rate'],
+                'display_total' => $fx['display_total'],
                 'cod_charge' => $codCharge,
                 'coupon_id' => $couponId,
                 'coupon_code' => $couponCode,
@@ -205,8 +223,10 @@ class OrderService
                 'shipping_address_line2' => $data['shipping_address_line2'] ?? null,
                 'shipping_city' => $data['shipping_city'],
                 'shipping_state' => $data['shipping_state'],
+                'shipping_state_code' => $data['shipping_state_code'] ?? null,
                 'shipping_pincode' => $data['shipping_pincode'],
-                'shipping_country' => $data['shipping_country'] ?? 'India',
+                'shipping_country' => $shippingPolicy['country_name'],
+                'shipping_country_code' => $shippingPolicy['country_iso2'],
                 'shipping_method' => $shippingMethod,
                 'customer_notes' => $data['customer_notes'] ?? null,
                 'confirmed_at' => $paymentMethod === 'cod' ? now() : null,
@@ -318,8 +338,41 @@ class OrderService
             $couponMessage = $couponRes['message'];
         }
 
-        $charges = $this->calculateCharges($subtotal, $shippingMethod, $paymentMethod);
+        $countryProvided = trim((string) ($data['shipping_country'] ?? $data['shipping_country_code'] ?? '')) !== '';
+        $shippingPolicy = $countryProvided
+            ? $this->shippingService->resolveForCountry(
+                (string) ($data['shipping_country'] ?? ''),
+                $data['shipping_country_code'] ?? null
+            )
+            : $this->shippingService->resolveFallbackPreview();
+
+        $effectiveShippingMethod = $shippingMethod === 'express' && $shippingPolicy['express_rate_usd'] === null
+            ? 'standard'
+            : $shippingMethod;
+        $globalCodEnabled = (bool) $this->settingService->get('cod_enabled', true);
+        $codAllowed = $globalCodEnabled && (bool) $shippingPolicy['cod_allowed'];
+        $effectivePaymentMethod = ($paymentMethod === 'cod' && !$codAllowed) ? 'razorpay' : $paymentMethod;
+
+        $charges = $this->calculateCharges($subtotal, $effectiveShippingMethod, $effectivePaymentMethod, $shippingPolicy);
         $total = round(max(0, ($subtotal - $discountAmount) + $charges['shipping_charge'] + $charges['cod_charge']), 2);
+        $fx = $this->currencyRateService->convertUsdAmount($total, $data['display_currency'] ?? null);
+
+        $options = [
+            [
+                'method' => 'standard',
+                'label' => 'Standard Shipping',
+                'rate_usd' => ($shippingPolicy['free_shipping_threshold_usd'] !== null && $subtotal >= $shippingPolicy['free_shipping_threshold_usd'])
+                    ? 0.0
+                    : $shippingPolicy['standard_rate_usd'],
+            ],
+        ];
+        if ($shippingPolicy['express_rate_usd'] !== null) {
+            $options[] = [
+                'method' => 'express',
+                'label' => 'Express Shipping',
+                'rate_usd' => $shippingPolicy['express_rate_usd'],
+            ];
+        }
 
         return [
             'items' => $quotedItems,
@@ -331,7 +384,17 @@ class OrderService
             'cod_charge' => $charges['cod_charge'],
             'tax_amount' => 0.0,
             'total' => $total,
+            'display_currency' => $fx['display_currency'],
+            'fx_rate' => $fx['fx_rate'],
+            'display_total' => $fx['display_total'],
             'free_shipping_threshold' => $charges['free_shipping_threshold'],
+            'shipping_method' => $effectiveShippingMethod,
+            'shipping_options' => $options,
+            'estimated_days_min' => $shippingPolicy['estimated_days_min'],
+            'estimated_days_max' => $shippingPolicy['estimated_days_max'],
+            'cod_allowed' => $codAllowed,
+            'zone_name' => $shippingPolicy['zone_name'],
+            'shipping_country_code' => $shippingPolicy['country_iso2'],
         ];
     }
 
@@ -764,23 +827,29 @@ class OrderService
         return null;
     }
 
-    protected function calculateCharges(float $subtotal, string $shippingMethod, string $paymentMethod): array
-    {
-        $freeShippingThreshold = (float) $this->settingService->get('free_shipping_threshold', 75.0);
-        $standardShippingFee = (float) $this->settingService->get('shipping_fee_standard', 9.99);
-        $expressShippingFee = (float) $this->settingService->get('shipping_fee_express', 24.99);
+    protected function calculateCharges(
+        float $subtotal,
+        string $shippingMethod,
+        string $paymentMethod,
+        ?array $shippingPolicy = null
+    ): array {
+        $policy = $shippingPolicy ?? $this->shippingService->resolveFallbackPreview();
+        $freeShippingThreshold = $policy['free_shipping_threshold_usd'];
+        $standardShippingFee = (float) $policy['standard_rate_usd'];
+        $expressShippingFee = $policy['express_rate_usd'] !== null ? (float) $policy['express_rate_usd'] : $standardShippingFee;
         $codChargeFee = (float) $this->settingService->get('cod_charge', 2.0);
 
+        $isFreeStandard = $freeShippingThreshold !== null && $subtotal >= (float) $freeShippingThreshold;
         $shippingCharge = $shippingMethod === 'express'
             ? $expressShippingFee
-            : ($subtotal >= $freeShippingThreshold ? 0.0 : $standardShippingFee);
+            : ($isFreeStandard ? 0.0 : $standardShippingFee);
 
         $codCharge = $paymentMethod === 'cod' ? $codChargeFee : 0.0;
 
         return [
-            'shipping_charge' => $shippingCharge,
-            'cod_charge' => $codCharge,
-            'free_shipping_threshold' => $freeShippingThreshold,
+            'shipping_charge' => round((float) $shippingCharge, 2),
+            'cod_charge' => round((float) $codCharge, 2),
+            'free_shipping_threshold' => $freeShippingThreshold !== null ? (float) $freeShippingThreshold : null,
         ];
     }
 

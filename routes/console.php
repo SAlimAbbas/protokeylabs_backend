@@ -3,6 +3,7 @@
 use App\Models\AdminUser;
 use App\Models\CustomOrderRequest;
 use App\Models\User;
+use App\Services\CurrencyRateService;
 use App\Services\OrderService;
 use Carbon\Carbon;
 use Illuminate\Foundation\Inspiring;
@@ -198,3 +199,15 @@ Artisan::command('app:migrate-custom-order-attachments', function () {
 })->purpose('Move legacy public custom-order reference images onto private local disk and normalize DB paths');
 
 Schedule::command('orders:expire-unpaid')->everyFiveMinutes();
+
+Artisan::command('rates:refresh', function (CurrencyRateService $currencyRateService) {
+    $res = $currencyRateService->refreshRates();
+    if (!empty($res['updated'])) {
+        $this->info("Refreshed {$res['count']} currency rate(s).");
+        return self::SUCCESS;
+    }
+    $this->warn('Rate refresh did not update: ' . ($res['message'] ?? 'unknown reason'));
+    return self::SUCCESS;
+})->purpose('Refresh USD exchange rates from ExchangeRate API and cache results');
+
+Schedule::command('rates:refresh')->everySixHours();

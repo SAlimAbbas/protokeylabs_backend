@@ -2,7 +2,9 @@
 
 use App\Http\Controllers\Api\AdminApiController;
 use App\Http\Controllers\Api\AdminHomeContentController;
+use App\Http\Controllers\Api\AdminShippingController;
 use App\Http\Controllers\Api\CustomerApiController;
+use App\Http\Controllers\Api\GeoCurrencyController;
 use App\Http\Controllers\Api\StorefrontApiController;
 use App\Http\Controllers\RazorpayWebhookController;
 use Illuminate\Support\Facades\Route;
@@ -26,6 +28,19 @@ Route::middleware(['throttle:public-read', 'cache.headers.mode:public'])
 
 Route::get('/products', [StorefrontApiController::class, 'products'])
     ->middleware(['throttle:search', 'cache.headers.mode:public'])
+    ->withoutMiddleware([\Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class]);
+
+// Public stateless geo & currency endpoints (cached, no cookies)
+Route::middleware(['throttle:geo', 'cache.headers.mode:public'])
+    ->withoutMiddleware([\Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class])
+    ->group(function () {
+        Route::get('/geo/countries', [GeoCurrencyController::class, 'countries']);
+        Route::get('/geo/countries/{iso2}/states', [GeoCurrencyController::class, 'states']);
+        Route::get('/currency/rates', [GeoCurrencyController::class, 'rates']);
+    });
+
+Route::get('/geo/detect', [GeoCurrencyController::class, 'detect'])
+    ->middleware(['throttle:geo', 'cache.headers.mode:private'])
     ->withoutMiddleware([\Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class]);
 
 Route::post('/products/{slug}/view', [StorefrontApiController::class, 'recordView'])
@@ -198,5 +213,13 @@ Route::middleware('cache.headers.mode:private')->prefix('admin')->group(function
         Route::post('/faqs', [AdminHomeContentController::class, 'storeFaq']);
         Route::put('/faqs/{id}', [AdminHomeContentController::class, 'updateFaq'])->whereNumber('id');
         Route::delete('/faqs/{id}', [AdminHomeContentController::class, 'deleteFaq'])->whereNumber('id');
+
+        // Shipping Zones & Currency Rates
+        Route::get('/shipping-zones', [AdminShippingController::class, 'index']);
+        Route::post('/shipping-zones', [AdminShippingController::class, 'storeZone']);
+        Route::put('/shipping-zones/{id}', [AdminShippingController::class, 'updateZone'])->whereNumber('id');
+        Route::delete('/shipping-zones/{id}', [AdminShippingController::class, 'destroyZone'])->whereNumber('id');
+        Route::post('/shipping-settings', [AdminShippingController::class, 'updateSettings']);
+        Route::post('/currency-rates/refresh', [AdminShippingController::class, 'refreshRates']);
     });
 });

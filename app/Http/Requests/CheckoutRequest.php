@@ -27,10 +27,13 @@ class CheckoutRequest extends FormRequest
             'shipping_address_line2' => ['nullable', 'string', 'max:255'],
             'shipping_city' => ['required', 'string', 'max:100'],
             'shipping_state' => ['required', 'string', 'max:100'],
+            'shipping_state_code' => ['nullable', 'string', 'max:32'],
             'shipping_pincode' => ['required', 'string', 'max:20'],
             'shipping_country' => ['required', 'string', 'max:100'],
+            'shipping_country_code' => ['nullable', 'string', 'size:2'],
             'shipping_method' => ['required', 'in:standard,express'],
             'payment_method' => ['required', 'in:razorpay,cod'],
+            'display_currency' => ['nullable', 'string', 'size:3'],
             'coupon_code' => ['nullable', 'string', 'max:64'],
             'customer_notes' => ['nullable', 'string', 'max:1000'],
         ];

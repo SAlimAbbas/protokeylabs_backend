@@ -23,6 +23,7 @@ class SettingService
         'instagram_url',
         'etsy_url',
         'materials_and_finish',
+        'ship_to_unlisted_countries',
     ];
 
     public const SECRET_KEYS = [

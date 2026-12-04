@@ -19,8 +19,10 @@ class Address extends Model
         'address_line2',
         'city',
         'state',
+        'state_code',
         'pincode',
         'country',
+        'country_code',
         'is_default',
     ];
 

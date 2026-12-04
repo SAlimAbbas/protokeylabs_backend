@@ -52,4 +52,12 @@ return [
         'secret' => env('TURNSTILE_SECRET_KEY'),
     ],
 
+    'countrystatecity' => [
+        'key' => env('COUNTRYSTATECITY_API_KEY'),
+    ],
+
+    'exchangerate' => [
+        'key' => env('EXCHANGERATE_API_KEY'),
+    ],
+
 ];

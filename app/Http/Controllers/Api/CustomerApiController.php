@@ -1014,8 +1014,10 @@ class CustomerApiController extends Controller
             'address_line2' => ['nullable', 'string', 'max:255'],
             'city' => ['required', 'string', 'max:100'],
             'state' => ['required', 'string', 'max:100'],
-            'pincode' => ['required', 'string', 'max:20', 'regex:/^[0-9A-Za-z\s\-]{3,10}$/'],
-            'country' => ['nullable', 'string', 'max:100'],
+            'state_code' => ['nullable', 'string', 'max:32'],
+            'pincode' => ['required', 'string', 'max:20', 'regex:/^[0-9A-Za-z\s\-]{2,20}$/'],
+            'country' => ['required', 'string', 'max:100'],
+            'country_code' => ['nullable', 'string', 'size:2'],
             'is_default' => ['boolean'],
         ]);
 

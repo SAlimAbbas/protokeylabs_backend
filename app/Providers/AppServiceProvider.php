@@ -6,6 +6,7 @@ use App\Models\Banner;
 use App\Models\Category;
 use App\Models\Collection;
 use App\Models\CollectionProduct;
+use App\Models\CurrencyRate;
 use App\Models\Faq;
 use App\Models\HomeSection;
 use App\Models\OrderItem;
@@ -15,6 +16,8 @@ use App\Models\ProductVariation;
 use App\Models\Review;
 use App\Models\Series;
 use App\Models\Setting;
+use App\Models\ShippingZone;
+use App\Models\ShippingZoneCountry;
 use App\Observers\CatalogCacheObserver;
 use App\Services\SettingService;
 use Illuminate\Cache\RateLimiting\Limit;
@@ -45,6 +48,9 @@ class AppServiceProvider extends ServiceProvider
             CollectionProduct::class,
             HomeSection::class,
             Faq::class,
+            ShippingZone::class,
+            ShippingZoneCountry::class,
+            CurrencyRate::class,
         ] as $modelClass) {
             $modelClass::observe(CatalogCacheObserver::class);
         }
@@ -57,6 +63,10 @@ class AppServiceProvider extends ServiceProvider
 
         RateLimiter::for('public-read', fn (Request $request) =>
             Limit::perMinute(120)->by($request->ip())->response($json429)
+        );
+
+        RateLimiter::for('geo', fn (Request $request) =>
+            Limit::perMinute(60)->by($request->ip() . '|' . $request->path())->response($json429)
         );
 
         RateLimiter::for('search', fn (Request $request) =>

@@ -26,6 +26,7 @@ class AdminSettingsRequest extends FormRequest
             'instagram_url' => ['sometimes', 'nullable', 'url', 'max:500', 'starts_with:https://'],
             'etsy_url' => ['sometimes', 'nullable', 'url', 'max:500', 'starts_with:https://'],
             'materials_and_finish' => ['sometimes', 'nullable', 'string', 'max:20000'],
+            'ship_to_unlisted_countries' => ['sometimes', 'boolean'],
         ];
     }
 }

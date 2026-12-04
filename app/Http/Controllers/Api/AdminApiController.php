@@ -1094,6 +1094,7 @@ class AdminApiController extends Controller
             'shipping_fee_express' => (float) $this->settingService->get('shipping_fee_express', 24.99),
             'cod_enabled' => (bool) $this->settingService->get('cod_enabled', true),
             'cod_charge' => (float) $this->settingService->get('cod_charge', 2.0),
+            'ship_to_unlisted_countries' => filter_var($this->settingService->get('ship_to_unlisted_countries', false), FILTER_VALIDATE_BOOLEAN),
             'instagram_url' => $this->settingService->get('instagram_url', ''),
             'etsy_url' => $this->settingService->get('etsy_url', ''),
             'materials_and_finish' => $this->settingService->get(
