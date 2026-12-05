@@ -4,6 +4,8 @@ namespace App\Services;
 
 use App\Models\ShippingZone;
 use App\Models\ShippingZoneCountry;
+use App\Support\CatalogCache;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -13,6 +15,54 @@ class ShippingService
         protected SettingService $settingService,
         protected GeoService $geoService
     ) {}
+
+    /**
+     * Countries selectable on checkout/account forms (active zone countries unless unlisted is allowed).
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function getShippableCountries(): array
+    {
+        $version = CatalogCache::version();
+        $allowUnlisted = filter_var($this->settingService->get('ship_to_unlisted_countries', false), FILTER_VALIDATE_BOOLEAN);
+        $cacheKey = "shipping:countries:v{$version}:" . ($allowUnlisted ? 'all' : 'zones');
+
+        return Cache::remember($cacheKey, 300, function () use ($allowUnlisted) {
+            if ($allowUnlisted) {
+                return $this->geoService->getCountries();
+            }
+
+            $zoneCountries = ShippingZoneCountry::query()
+                ->whereHas('zone', fn ($q) => $q->where('is_active', true))
+                ->orderBy('country_name')
+                ->get(['country_iso2', 'country_name']);
+
+            if ($zoneCountries->isEmpty()) {
+                return [];
+            }
+
+            $geoLookup = [];
+            $cachedGeo = Cache::get('geo:countries:fresh') ?? Cache::get('geo:countries:stale') ?? [];
+            if (is_array($cachedGeo)) {
+                foreach ($cachedGeo as $row) {
+                    if (is_array($row) && !empty($row['iso2'])) {
+                        $geoLookup[strtoupper((string) $row['iso2'])] = $row;
+                    }
+                }
+            }
+
+            return $zoneCountries->map(function (ShippingZoneCountry $c) use ($geoLookup) {
+                $iso2 = strtoupper($c->country_iso2);
+                $meta = $geoLookup[$iso2] ?? null;
+                return [
+                    'iso2' => $iso2,
+                    'name' => $meta['name'] ?? $c->country_name,
+                    'phone_code' => $meta['phone_code'] ?? '',
+                    'currency' => $meta['currency'] ?? 'USD',
+                ];
+            })->values()->all();
+        });
+    }
 
     /**
      * Resolve authoritative shipping zone and country identity for a checkout/quote input.
@@ -67,25 +117,6 @@ class ShippingService
             'free_shipping_threshold_usd' => (float) $this->settingService->get('free_shipping_threshold', 75.0),
             'estimated_days_min' => 5,
             'estimated_days_max' => 12,
-            'cod_allowed' => (bool) $this->settingService->get('cod_enabled', true),
-        ];
-    }
-
-    /**
-     * Global fallback used strictly when pre-address cart quote runs without a country yet.
-     */
-    public function resolveFallbackPreview(): array
-    {
-        return [
-            'country_iso2' => null,
-            'country_name' => null,
-            'zone_id' => null,
-            'zone_name' => null,
-            'standard_rate_usd' => (float) $this->settingService->get('shipping_fee_standard', 9.99),
-            'express_rate_usd' => (float) $this->settingService->get('shipping_fee_express', 24.99),
-            'free_shipping_threshold_usd' => (float) $this->settingService->get('free_shipping_threshold', 75.0),
-            'estimated_days_min' => 5,
-            'estimated_days_max' => 10,
             'cod_allowed' => (bool) $this->settingService->get('cod_enabled', true),
         ];
     }

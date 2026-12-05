@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Services\CurrencyRateService;
 use App\Services\GeoService;
+use App\Services\ShippingService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -12,8 +13,17 @@ class GeoCurrencyController extends Controller
 {
     public function __construct(
         protected GeoService $geoService,
-        protected CurrencyRateService $currencyRateService
+        protected CurrencyRateService $currencyRateService,
+        protected ShippingService $shippingService
     ) {}
+
+    public function shippingCountries(): JsonResponse
+    {
+        return response()->json([
+            'success' => true,
+            'countries' => $this->shippingService->getShippableCountries(),
+        ]);
+    }
 
     public function countries(): JsonResponse
     {

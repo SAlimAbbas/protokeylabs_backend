@@ -46,10 +46,29 @@
             @if ((float) $order->cod_charge > 0)
             COD Handling: ${{ number_format((float) $order->cod_charge, 2) }}<br>
             @endif
-            <strong style="color: #E8A03A; font-size: 16px;">Total Charged (USD): ${{ number_format((float) $order->total, 2) }}</strong>
-            @if (($order->display_currency ?? 'USD') !== 'USD' && $order->display_total !== null)
+            <strong style="color: #E8A03A; font-size: 16px;">Total Charged (USD): ${{ number_format((float) $order->total, 2) }} USD</strong>
+            <br><span style="color: #F4F2EE; font-size: 13px;">Order total {{ number_format((float) $order->total, 2) }} USD</span>
+            @if ($order->payment_method === 'cod')
+            @php
+                $cur = strtoupper((string) ($order->display_currency ?? 'USD'));
+                $decimals = in_array($cur, ['JPY', 'KRW', 'VND', 'ISK', 'CLP', 'PYG', 'UGX', 'RWF']) ? 0 : (in_array($cur, ['KWD', 'BHD', 'OMR', 'JOD', 'TND']) ? 3 : 2);
+                $fxFormatted = rtrim(rtrim(number_format((float) ($order->fx_rate ?? 1), 4, '.', ''), '0'), '.');
+            @endphp
+            <br><span style="color: #E8A03A; font-size: 13px; font-weight: bold;">
+                @if ($cur !== 'USD' && $order->display_total !== null)
+                Cash to pay on delivery: {{ $cur }} {{ number_format((float) $order->display_total, $decimals) }} (rate {{ $fxFormatted }}, fixed at order time)
+                @else
+                Cash to pay on delivery: USD {{ number_format((float) $order->total, 2) }}
+                @endif
+            </span>
+            @elseif (($order->display_currency ?? 'USD') !== 'USD' && $order->display_total !== null)
+            @php
+                $cur = strtoupper((string) $order->display_currency);
+                $decimals = in_array($cur, ['JPY', 'KRW', 'VND', 'ISK', 'CLP', 'PYG', 'UGX', 'RWF']) ? 0 : (in_array($cur, ['KWD', 'BHD', 'OMR', 'JOD', 'TND']) ? 3 : 2);
+                $fxFormatted = rtrim(rtrim(number_format((float) ($order->fx_rate ?? 1), 4, '.', ''), '0'), '.');
+            @endphp
             <br><span style="color: #A09FA8; font-size: 12px;">
-                Approx. local total ({{ $order->display_currency }} at rate {{ number_format((float) $order->fx_rate, 4) }}): {{ $order->display_currency }} {{ number_format((float) $order->display_total, in_array($order->display_currency, ['JPY', 'KRW', 'VND', 'ISK', 'CLP', 'PYG', 'UGX', 'RWF']) ? 0 : 2) }}
+                Approx. local total ({{ $cur }} at rate {{ $fxFormatted }}): {{ $cur }} {{ number_format((float) $order->display_total, $decimals) }}
             </span>
             @endif
         </p>

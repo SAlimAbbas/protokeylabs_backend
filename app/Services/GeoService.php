@@ -20,9 +20,19 @@ class GeoService
      */
     public function getCountries(): array
     {
+        return $this->getCountriesWithMeta()['countries'];
+    }
+
+    /**
+     * Return countries plus whether data came strictly from shipping-zone fallback rows.
+     *
+     * @return array{countries: array<int, array<string, mixed>>, is_fallback: bool}
+     */
+    public function getCountriesWithMeta(): array
+    {
         $fresh = Cache::get(self::CACHE_KEY_COUNTRIES);
         if (is_array($fresh) && count($fresh) > 0) {
-            return $fresh;
+            return ['countries' => $fresh, 'is_fallback' => false];
         }
 
         $apiKey = (string) config('services.countrystatecity.key', '');
@@ -65,7 +75,7 @@ class GeoService
                         usort($mapped, fn (array $a, array $b) => strcmp($a['name'], $b['name']));
                         Cache::put(self::CACHE_KEY_COUNTRIES, $mapped, now()->addDays(self::TTL_DAYS));
                         Cache::forever(self::STALE_KEY_COUNTRIES, $mapped);
-                        return $mapped;
+                        return ['countries' => $mapped, 'is_fallback' => false];
                     }
                 } else {
                     Log::warning('Geo countries upstream returned non-200 status.', ['status' => $response->status()]);
@@ -77,10 +87,10 @@ class GeoService
 
         $stale = Cache::get(self::STALE_KEY_COUNTRIES);
         if (is_array($stale) && count($stale) > 0) {
-            return $stale;
+            return ['countries' => $stale, 'is_fallback' => false];
         }
 
-        return ShippingZoneCountry::query()
+        $fallbackRows = ShippingZoneCountry::query()
             ->select(['country_iso2', 'country_name'])
             ->distinct()
             ->orderBy('country_name')
@@ -93,6 +103,8 @@ class GeoService
             ])
             ->values()
             ->all();
+
+        return ['countries' => $fallbackRows, 'is_fallback' => true];
     }
 
     /**

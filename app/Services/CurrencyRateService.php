@@ -114,8 +114,12 @@ class CurrencyRateService
             }
 
             $rates = $snapshot['rates'] ?? [];
-            $countries = $this->geoService->getCountries();
-            if (!empty($countries)) {
+            $countryMeta = $this->geoService->getCountriesWithMeta();
+            $countries = $countryMeta['countries'] ?? [];
+            $isFallback = !empty($countryMeta['is_fallback']);
+
+            // Only narrow saved FX rates to the country catalog when real upstream/cached metadata is present.
+            if (!$isFallback && !empty($countries)) {
                 $supportedCodes = collect($countries)
                     ->pluck('currency')
                     ->map(fn ($c) => strtoupper(trim((string) $c)))

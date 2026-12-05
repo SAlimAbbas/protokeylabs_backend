@@ -97,11 +97,36 @@
             <td>Grand Total (USD):</td>
             <td style="text-align: right; color: #E8A03A;">${{ number_format($order->total, 2) }} USD</td>
         </tr>
-        @if(($order->display_currency ?? 'USD') !== 'USD' && $order->display_total !== null)
         <tr>
-            <td style="color: #666; font-size: 11px;">Local Equivalent ({{ $order->display_currency }}, FX {{ number_format((float) $order->fx_rate, 4) }}):</td>
+            <td style="font-size: 11px; color: #333;">Order total</td>
+            <td style="text-align: right; font-size: 11px; color: #333;">{{ number_format($order->total, 2) }} USD</td>
+        </tr>
+        @if($order->payment_method === 'cod')
+        @php
+            $cur = strtoupper((string) ($order->display_currency ?? 'USD'));
+            $decimals = in_array($cur, ['JPY', 'KRW', 'VND', 'ISK', 'CLP', 'PYG', 'UGX', 'RWF']) ? 0 : (in_array($cur, ['KWD', 'BHD', 'OMR', 'JOD', 'TND']) ? 3 : 2);
+            $fxFormatted = rtrim(rtrim(number_format((float) ($order->fx_rate ?? 1), 4, '.', ''), '0'), '.');
+        @endphp
+        <tr>
+            <td style="color: #222; font-size: 11px; font-weight: bold;">Cash to pay on delivery:</td>
+            <td style="text-align: right; color: #222; font-size: 11px; font-weight: bold;">
+                @if($cur !== 'USD' && $order->display_total !== null)
+                {{ $cur }} {{ number_format((float) $order->display_total, $decimals) }} (rate {{ $fxFormatted }}, fixed at order time)
+                @else
+                USD {{ number_format((float) $order->total, 2) }}
+                @endif
+            </td>
+        </tr>
+        @elseif(($order->display_currency ?? 'USD') !== 'USD' && $order->display_total !== null)
+        @php
+            $cur = strtoupper((string) $order->display_currency);
+            $decimals = in_array($cur, ['JPY', 'KRW', 'VND', 'ISK', 'CLP', 'PYG', 'UGX', 'RWF']) ? 0 : (in_array($cur, ['KWD', 'BHD', 'OMR', 'JOD', 'TND']) ? 3 : 2);
+            $fxFormatted = rtrim(rtrim(number_format((float) ($order->fx_rate ?? 1), 4, '.', ''), '0'), '.');
+        @endphp
+        <tr>
+            <td style="color: #666; font-size: 11px;">Local Equivalent ({{ $cur }}, FX {{ $fxFormatted }}):</td>
             <td style="text-align: right; color: #555; font-size: 11px;">
-                {{ $order->display_currency }} {{ number_format((float) $order->display_total, in_array($order->display_currency, ['JPY', 'KRW', 'VND', 'ISK', 'CLP', 'PYG', 'UGX', 'RWF']) ? 0 : 2) }}
+                {{ $cur }} {{ number_format((float) $order->display_total, $decimals) }}
             </td>
         </tr>
         @endif

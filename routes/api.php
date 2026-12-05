@@ -35,6 +35,7 @@ Route::middleware(['throttle:geo', 'cache.headers.mode:public'])
     ->withoutMiddleware([\Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class])
     ->group(function () {
         Route::get('/geo/countries', [GeoCurrencyController::class, 'countries']);
+        Route::get('/shipping/countries', [GeoCurrencyController::class, 'shippingCountries']);
         Route::get('/geo/countries/{iso2}/states', [GeoCurrencyController::class, 'states']);
         Route::get('/currency/rates', [GeoCurrencyController::class, 'rates']);
     });

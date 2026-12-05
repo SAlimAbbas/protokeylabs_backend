@@ -667,6 +667,7 @@ class Phase1ReviewFixesTest extends TestCase
 
         $quoteRes = $this->postJson('/api/checkout/quote', [
             'items' => [['product_id' => $product->id, 'variation_id' => $variation->id, 'qty' => 1]],
+            'shipping_country' => 'IN',
             'shipping_method' => 'standard',
             'payment_method' => 'cod',
             'coupon_code' => 'PROTO10',

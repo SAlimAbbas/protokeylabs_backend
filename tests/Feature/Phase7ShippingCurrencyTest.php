@@ -446,11 +446,15 @@ class Phase7ShippingCurrencyTest extends TestCase
             ->assertHeader('Content-Type', 'application/pdf');
         $invoiceHtml = view('invoices.order', ['order' => $order->fresh('items')])->render();
         $this->assertStringContainsString('$57.00 USD', $invoiceHtml);
-        $this->assertStringContainsString('INR 4,788.00', $invoiceHtml);
+        $this->assertStringContainsString('Order total', $invoiceHtml);
+        $this->assertStringContainsString('57.00 USD', $invoiceHtml);
+        $this->assertStringContainsString('Cash to pay on delivery:', $invoiceHtml);
+        $this->assertStringContainsString('INR 4,788.00 (rate 84, fixed at order time)', $invoiceHtml);
 
         $mailHtml = (new OrderConfirmationMail($order->fresh('items')))->render();
-        $this->assertStringContainsString('Total Charged (USD): $57.00', $mailHtml);
-        $this->assertStringContainsString('INR 4,788.00', $mailHtml);
+        $this->assertStringContainsString('Total Charged (USD): $57.00 USD', $mailHtml);
+        $this->assertStringContainsString('Order total 57.00 USD', $mailHtml);
+        $this->assertStringContainsString('Cash to pay on delivery: INR 4,788.00 (rate 84, fixed at order time)', $mailHtml);
 
         Mail::assertQueued(OrderConfirmationMail::class);
 
@@ -461,5 +465,135 @@ class Phase7ShippingCurrencyTest extends TestCase
             'items' => [['product_id' => $product->id, 'variation_id' => $variation->id, 'qty' => 1]],
             'shipping_country' => 'DE',
         ])->assertOk()->assertJsonPath('quote.zone_name', 'Default global fallback');
+    }
+
+    public function test_env_example_files_contain_no_secrets_keys_or_tokens(): void
+    {
+        foreach ([base_path('.env.example'), dirname(base_path()) . '/frontend/.env.example'] as $path) {
+            if (!is_file($path)) {
+                continue;
+            }
+            foreach (preg_split('/\r?\n/', (string) file_get_contents($path)) as $line) {
+                $trimmed = trim($line);
+                if ($trimmed === '' || str_starts_with($trimmed, '#')) {
+                    continue;
+                }
+                if (preg_match('/^([A-Z0-9_]*_(?:KEY|SECRET|TOKEN))\s*=\s*(.*)$/', $trimmed, $m)) {
+                    $this->assertSame(
+                        '',
+                        trim($m[2], " \t\r\n\"'"),
+                        "{$path} must leave {$m[1]} empty."
+                    );
+                }
+            }
+        }
+    }
+
+    public function test_rates_endpoint_preserves_saved_currencies_when_geo_service_fails_and_caches_empty(): void
+    {
+        CurrencyRate::create(['code' => 'USD', 'rate' => 1.0, 'fetched_at' => now()]);
+        CurrencyRate::create(['code' => 'INR', 'rate' => 83.5, 'fetched_at' => now()]);
+        CurrencyRate::create(['code' => 'EUR', 'rate' => 0.92, 'fetched_at' => now()]);
+
+        $zone = ShippingZone::create([
+            'name' => 'Zone Fallback Test',
+            'standard_rate_usd' => 10.0,
+            'estimated_days_min' => 4,
+            'estimated_days_max' => 8,
+            'cod_allowed' => true,
+            'is_active' => true,
+        ]);
+        ShippingZoneCountry::create([
+            'zone_id' => $zone->id,
+            'country_iso2' => 'IN',
+            'country_name' => 'India',
+        ]);
+
+        Cache::flush();
+
+        Http::fake([
+            'https://api.countrystatecity.in/*' => Http::response(['error' => 'upstream down'], 500),
+        ]);
+
+        $res = $this->getJson('/api/currency/rates')
+            ->assertOk()
+            ->assertHeaderMissing('Set-Cookie');
+
+        $rates = $res->json('rates');
+        $this->assertArrayHasKey('USD', $rates);
+        $this->assertArrayHasKey('INR', $rates);
+        $this->assertArrayHasKey('EUR', $rates);
+        $this->assertEquals(83.5, (float) $rates['INR']);
+        $this->assertEquals(0.92, (float) $rates['EUR']);
+    }
+
+    public function test_shipping_countries_endpoint_returns_only_active_zone_countries_unless_unlisted_allowed(): void
+    {
+        $activeZone = ShippingZone::create([
+            'name' => 'Active Zone',
+            'standard_rate_usd' => 5.0,
+            'estimated_days_min' => 3,
+            'estimated_days_max' => 6,
+            'cod_allowed' => true,
+            'is_active' => true,
+        ]);
+        ShippingZoneCountry::create(['zone_id' => $activeZone->id, 'country_iso2' => 'IN', 'country_name' => 'India']);
+        ShippingZoneCountry::create(['zone_id' => $activeZone->id, 'country_iso2' => 'FR', 'country_name' => 'France']);
+
+        $inactiveZone = ShippingZone::create([
+            'name' => 'Paused Zone',
+            'standard_rate_usd' => 15.0,
+            'estimated_days_min' => 5,
+            'estimated_days_max' => 10,
+            'cod_allowed' => false,
+            'is_active' => false,
+        ]);
+        ShippingZoneCountry::create(['zone_id' => $inactiveZone->id, 'country_iso2' => 'DE', 'country_name' => 'Germany']);
+
+        Cache::put('geo:countries:fresh', [
+            ['iso2' => 'FR', 'name' => 'France', 'phone_code' => '+33', 'currency' => 'EUR'],
+            ['iso2' => 'DE', 'name' => 'Germany', 'phone_code' => '+49', 'currency' => 'EUR'],
+            ['iso2' => 'IN', 'name' => 'India', 'phone_code' => '+91', 'currency' => 'INR'],
+            ['iso2' => 'JP', 'name' => 'Japan', 'phone_code' => '+81', 'currency' => 'JPY'],
+        ], now()->addDay());
+
+        $res = $this->withHeaders(['Origin' => 'http://localhost:3000'])
+            ->getJson('/api/shipping/countries')
+            ->assertOk()
+            ->assertHeaderMissing('Set-Cookie');
+
+        $isos = collect($res->json('countries'))->pluck('iso2')->all();
+        $this->assertEquals(['FR', 'IN'], $isos);
+        $this->assertNotContains('JP', $isos);
+        $this->assertNotContains('DE', $isos);
+
+        // Enabling ship_to_unlisted_countries expands selectable list to all geo countries
+        Setting::updateOrCreate(['key' => 'ship_to_unlisted_countries'], ['value' => '1', 'group' => 'shipping', 'is_public' => true]);
+        Cache::forget('setting.ship_to_unlisted_countries');
+        \App\Support\CatalogCache::bump();
+
+        $allRes = $this->getJson('/api/shipping/countries')->assertOk();
+        $allIsos = collect($allRes->json('countries'))->pluck('iso2')->all();
+        $this->assertContains('JP', $allIsos);
+        $this->assertContains('IN', $allIsos);
+    }
+
+    public function test_quote_without_country_returns_shipping_required_with_no_made_up_fees_or_estimates(): void
+    {
+        [$product, $variation] = $this->makeProduct(79.99, 10);
+
+        $res = $this->postJson('/api/checkout/quote', [
+            'items' => [['product_id' => $product->id, 'variation_id' => $variation->id, 'qty' => 1]],
+            'shipping_method' => 'standard',
+            'payment_method' => 'cod',
+        ])->assertOk();
+
+        $res->assertJsonPath('quote.shipping_required', true)
+            ->assertJsonPath('quote.shipping_charge', null)
+            ->assertJsonPath('quote.cod_charge', 0)
+            ->assertJsonPath('quote.estimated_days_min', null)
+            ->assertJsonPath('quote.estimated_days_max', null)
+            ->assertJsonPath('quote.shipping_options', [])
+            ->assertJsonPath('quote.total', 79.99);
     }
 }
