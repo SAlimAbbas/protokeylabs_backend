@@ -14,6 +14,7 @@ class CloudinaryService
         'protokeylabs/banners',
         'protokeylabs/collections',
         'protokeylabs/custom-orders',
+        'protokeylabs/reviews',
     ];
 
     public const MAX_IMAGE_BYTES = 8 * 1024 * 1024;  // 8 MB

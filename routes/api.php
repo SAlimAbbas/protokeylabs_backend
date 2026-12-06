@@ -140,8 +140,16 @@ Route::middleware(['customer.auth', 'throttle:account', 'cache.headers.mode:priv
     Route::post('/notifications/{id}/read', [NotificationController::class, 'customerMarkRead'])->whereNumber('id');
 });
 
+Route::get('/products/{productId}/review-eligibility', [CustomerApiController::class, 'reviewEligibility'])
+    ->middleware(['customer.auth', 'throttle:account', 'cache.headers.mode:private'])
+    ->whereNumber('productId');
+
 Route::post('/products/{productId}/reviews', [CustomerApiController::class, 'submitReview'])
     ->middleware(['customer.auth', 'throttle:review']);
+
+Route::get('/reviews/{id}/image', [CustomerApiController::class, 'getReviewImage'])
+    ->middleware(['throttle:search'])
+    ->whereNumber('id');
 
 // React Admin Panel Endpoints
 Route::middleware('cache.headers.mode:private')->prefix('admin')->group(function () {

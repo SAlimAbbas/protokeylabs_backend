@@ -585,17 +585,54 @@ class SecurityPhase1Test extends TestCase
             'body' => 'Nice!',
         ])->assertStatus(403);
 
-        // Verified user succeeds with is_approved=false; duplicate returns 422 cleanly
+        // Verified user WITHOUT delivered order is rejected (403)
         $verified = $this->makeUser('ver@example.com', verified: true);
         Sanctum::actingAs($verified);
         $this->postJson("/api/products/{$product->id}/reviews", [
             'rating' => 5,
             'body' => 'Amazing finish!',
-        ])->assertStatus(200)->assertJsonPath('review.is_verified_buyer', false);
+        ])->assertStatus(403);
+
+        // Verified user WITH delivered order succeeds with is_approved=false; duplicate returns 422 cleanly
+        $delivered = Order::create([
+            'order_number' => 'PKL-SEC16-DEL',
+            'user_id' => $verified->id,
+            'status' => 'delivered',
+            'payment_method' => 'cod',
+            'payment_status' => 'paid',
+            'subtotal' => 75,
+            'total' => 75,
+            'shipping_name' => 'Ver Collector',
+            'shipping_phone' => '9876543210',
+            'shipping_address_line1' => '100 Main St',
+            'shipping_city' => 'Kanpur',
+            'shipping_state' => 'UP',
+            'shipping_pincode' => '208001',
+            'shipping_country' => 'India',
+            'shipping_method' => 'standard',
+        ]);
+        OrderItem::create([
+            'order_id' => $delivered->id,
+            'product_id' => $product->id,
+            'product_name' => $product->name,
+            'scale' => '1/6',
+            'product_sku' => $product->sku,
+            'product_image' => '',
+            'product_series' => 'Test',
+            'price' => 75,
+            'qty' => 1,
+            'subtotal' => 75,
+        ]);
+
+        $this->postJson("/api/products/{$product->id}/reviews", [
+            'rating' => 5,
+            'body' => 'Amazing finish!',
+        ])->assertStatus(200)->assertJsonPath('review.is_verified_buyer', true);
 
         $this->assertDatabaseHas('reviews', [
             'product_id' => $product->id,
             'user_id' => $verified->id,
+            'order_id' => $delivered->id,
             'is_approved' => false,
         ]);
 

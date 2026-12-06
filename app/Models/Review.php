@@ -17,6 +17,8 @@ class Review extends Model
         'rating',
         'title',
         'body',
+        'image_url',
+        'image_path',
         'is_approved',
         'admin_reply',
         'admin_replied_at',

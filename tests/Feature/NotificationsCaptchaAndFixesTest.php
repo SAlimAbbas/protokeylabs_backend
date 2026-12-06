@@ -5,6 +5,8 @@ namespace Tests\Feature;
 use App\Models\AdminNotification;
 use App\Models\AdminUser;
 use App\Models\ContactMessage;
+use App\Models\Order;
+use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\ProductVariation;
 use App\Models\Review;
@@ -15,9 +17,11 @@ use App\Models\User;
 use App\Models\UserNotification;
 use App\Services\CaptchaService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -275,5 +279,137 @@ class NotificationsCaptchaAndFixesTest extends TestCase
             urlencode('http://localhost:3000/api/auth/google/callback'),
             (string) $res->json('url')
         );
+    }
+
+    public function test_reviews_require_delivered_order_and_support_single_image_upload(): void
+    {
+        Storage::fake('local');
+
+        $admin = AdminUser::create([
+            'name' => 'Review Admin',
+            'email' => 'rev-admin@protokeylabs.test',
+            'password' => Hash::make('AdminPass#123'),
+            'role' => 'super_admin',
+        ]);
+        $series = Series::create(['name' => 'Review Series', 'slug' => 'review-series', 'is_active' => true]);
+        $product = Product::create([
+            'series_id' => $series->id,
+            'name' => 'Eren Statue',
+            'slug' => 'eren-statue',
+            'sku' => 'EREN-01',
+            'price' => 120.00,
+            'stock_qty' => 5,
+            'short_description' => 'Hand-painted 1/6 resin figure.',
+            'description' => '<p>Detailed sculpt.</p>',
+            'is_active' => true,
+        ]);
+
+        $nonBuyer = User::create([
+            'name' => 'Non Buyer',
+            'email' => 'nonbuyer@example.com',
+            'password' => Hash::make('Pass1234!'),
+            'email_verified_at' => now(),
+            'is_active' => true,
+        ]);
+        Sanctum::actingAs($nonBuyer, ['customer'], 'sanctum');
+        $this->getJson("/api/products/{$product->id}/review-eligibility")
+            ->assertOk()
+            ->assertJsonPath('can_review', false)
+            ->assertJsonPath('reason', 'purchase_required');
+        $this->postJson("/api/products/{$product->id}/reviews", [
+            'rating' => 5,
+            'body' => 'Should be rejected.',
+        ])->assertStatus(403);
+
+        // User with shipped (not yet delivered) order is still blocked
+        $buyer = User::create([
+            'name' => 'Real Buyer',
+            'email' => 'realbuyer@example.com',
+            'password' => Hash::make('Pass1234!'),
+            'email_verified_at' => now(),
+            'is_active' => true,
+        ]);
+        $order = Order::create([
+            'order_number' => 'PKL-REV-ELIG-1',
+            'user_id' => $buyer->id,
+            'status' => 'shipped',
+            'payment_method' => 'cod',
+            'payment_status' => 'pending',
+            'subtotal' => 120.00,
+            'total' => 120.00,
+            'shipping_name' => 'Real Buyer',
+            'shipping_phone' => '9876543210',
+            'shipping_address_line1' => '100 Main St',
+            'shipping_city' => 'Mumbai',
+            'shipping_state' => 'MH',
+            'shipping_pincode' => '400001',
+            'shipping_country' => 'India',
+            'shipping_method' => 'standard',
+        ]);
+        OrderItem::create([
+            'order_id' => $order->id,
+            'product_id' => $product->id,
+            'product_name' => $product->name,
+            'scale' => '1/6',
+            'product_sku' => 'EREN-01',
+            'product_image' => '',
+            'product_series' => 'Review Series',
+            'price' => 120.00,
+            'qty' => 1,
+            'subtotal' => 120.00,
+        ]);
+
+        $this->actingAs($buyer, 'web');
+        $this->getJson("/api/products/{$product->id}/review-eligibility")
+            ->assertOk()
+            ->assertJsonPath('can_review', false)
+            ->assertJsonPath('reason', 'awaiting_delivery');
+        $this->postJson("/api/products/{$product->id}/reviews", [
+            'rating' => 5,
+            'body' => 'Not delivered yet.',
+        ])->assertStatus(403);
+
+        // Once delivered, buyer is eligible and can upload a single photo
+        $order->forceFill(['status' => 'delivered'])->save();
+        $this->getJson("/api/products/{$product->id}/review-eligibility")
+            ->assertOk()
+            ->assertJsonPath('can_review', true)
+            ->assertJsonPath('reason', 'ok');
+
+        // Reject multiple images (`images[]`)
+        $this->post("/api/products/{$product->id}/reviews", [
+            'rating' => 5,
+            'body' => 'Trying two images.',
+            'images' => [
+                UploadedFile::fake()->image('a.jpg', 200, 200),
+                UploadedFile::fake()->image('b.jpg', 200, 200),
+            ],
+        ], ['Accept' => 'application/json'])->assertStatus(422);
+
+        $photo = UploadedFile::fake()->image('collector-photo.png', 300, 300);
+        $res = $this->post("/api/products/{$product->id}/reviews", [
+            'rating' => 5,
+            'title' => 'Incredible resin finish',
+            'body' => 'Paint shading looks sharp cleanly.',
+            'image' => $photo,
+        ], ['Accept' => 'application/json'])->assertOk();
+
+        $reviewId = $res->json('review.id');
+        $imageUrl = $res->json('review.image_url');
+        $this->assertSame("/api/reviews/{$reviewId}/image", $imageUrl);
+        $this->assertTrue((bool) $res->json('review.is_verified_buyer'));
+
+        // Guest cannot view unapproved review photo yet
+        \Illuminate\Support\Facades\Auth::guard('web')->logout();
+        $this->get($imageUrl)->assertStatus(404);
+
+        // Admin approves -> public product & image become visible
+        Sanctum::actingAs($admin, ['admin'], 'sanctum');
+        $this->patchJson("/api/admin/reviews/{$reviewId}/toggle-approved")->assertOk();
+
+        $this->get($imageUrl)->assertOk();
+        $this->getJson("/api/products/{$product->slug}")
+            ->assertOk()
+            ->assertJsonPath('product.reviews.0.image_url', $imageUrl);
     }
 }

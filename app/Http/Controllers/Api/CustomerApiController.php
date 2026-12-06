@@ -14,6 +14,7 @@ use App\Models\Review;
 use App\Models\User;
 use App\Models\Wishlist;
 use App\Services\CaptchaService;
+use App\Services\CloudinaryService;
 use App\Services\GoogleAuthService;
 use App\Services\NotificationService;
 use App\Services\OrderService;
@@ -28,6 +29,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Password;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
@@ -39,7 +41,8 @@ class CustomerApiController extends Controller
         protected OrderService $orderService,
         protected GoogleAuthService $googleAuthService,
         protected CaptchaService $captchaService,
-        protected NotificationService $notificationService
+        protected NotificationService $notificationService,
+        protected CloudinaryService $cloudinaryService
     ) {}
 
     public function register(Request $request): JsonResponse
@@ -1110,6 +1113,51 @@ class CustomerApiController extends Controller
         return response()->json(['success' => true, 'message' => 'Default address set.']);
     }
 
+    public function reviewEligibility(Request $request, int $productId): JsonResponse
+    {
+        /** @var User $user */
+        $user = $request->user();
+        Product::active()->findOrFail($productId);
+
+        $hasReviewed = Review::where('user_id', $user->id)
+            ->where('product_id', $productId)
+            ->exists();
+
+        $deliveredOrder = Order::where('user_id', $user->id)
+            ->where('status', 'delivered')
+            ->whereHas('items', fn ($q) => $q->where('product_id', $productId))
+            ->latest()
+            ->first();
+
+        $hasPendingOrder = false;
+        if (!$deliveredOrder) {
+            $hasPendingOrder = Order::where('user_id', $user->id)
+                ->whereNotIn('status', ['delivered', 'cancelled', 'refunded'])
+                ->whereHas('items', fn ($q) => $q->where('product_id', $productId))
+                ->exists();
+        }
+
+        $emailVerified = $user->hasVerifiedEmail();
+        $canReview = $emailVerified && !$hasReviewed && $deliveredOrder !== null;
+
+        $reason = match (true) {
+            !$emailVerified => 'email_unverified',
+            $hasReviewed => 'already_reviewed',
+            $deliveredOrder !== null => 'ok',
+            $hasPendingOrder => 'awaiting_delivery',
+            default => 'purchase_required',
+        };
+
+        return response()->json([
+            'success' => true,
+            'can_review' => $canReview,
+            'has_reviewed' => $hasReviewed,
+            'has_delivered_purchase' => $deliveredOrder !== null,
+            'has_pending_order' => $hasPendingOrder,
+            'reason' => $reason,
+        ]);
+    }
+
     public function submitReview(Request $request, int $productId): JsonResponse
     {
         /** @var User $user */
@@ -1124,10 +1172,17 @@ class CustomerApiController extends Controller
 
         Product::active()->findOrFail($productId);
 
+        if ($request->hasFile('images') || is_array($request->file('image'))) {
+            throw ValidationException::withMessages([
+                'image' => ['Only a single image may be uploaded per review.'],
+            ]);
+        }
+
         $validated = $request->validate([
             'rating' => ['required', 'integer', 'min:1', 'max:5'],
             'title' => ['nullable', 'string', 'max:255'],
             'body' => ['required', 'string', 'min:3', 'max:2000'],
+            'image' => ['nullable', 'file', 'image', 'mimes:jpeg,jpg,png,webp', 'max:4096'],
         ]);
 
         if (Review::where('user_id', $user->id)->where('product_id', $productId)->exists()) {
@@ -1143,15 +1198,47 @@ class CustomerApiController extends Controller
             ->latest()
             ->first();
 
+        if (!$deliveredOrder) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Only customers who have purchased and received this product (Delivered order) can submit a review.',
+            ], 403);
+        }
+
+        $imageUrl = null;
+        $imagePath = null;
+        if ($request->hasFile('image')) {
+            $file = $request->file('image');
+            try {
+                if ($this->cloudinaryService->isConfigured()) {
+                    $uploaded = $this->cloudinaryService->uploadMedia($file, 'protokeylabs/reviews');
+                    $imageUrl = $uploaded['url'] ?? null;
+                } else {
+                    $imagePath = $this->cloudinaryService->storePrivateImageStripExif($file, 'reviews', 'local');
+                }
+            } catch (\InvalidArgumentException $e) {
+                throw ValidationException::withMessages([
+                    'image' => [$e->getMessage()],
+                ]);
+            }
+        }
+
         $review = Review::create([
             'user_id' => $user->id,
             'product_id' => $productId,
-            'order_id' => $deliveredOrder?->id,
+            'order_id' => $deliveredOrder->id,
             'rating' => (int) $validated['rating'],
             'title' => $validated['title'] ?? null,
             'body' => $validated['body'],
+            'image_url' => $imageUrl,
+            'image_path' => $imagePath,
             'is_approved' => false,
         ]);
+
+        if ($imagePath !== null && $review->image_url === null) {
+            $review->image_url = "/api/reviews/{$review->id}/image";
+            $review->save();
+        }
 
         $review->load('user:id,name,avatar', 'product:id,name');
 
@@ -1167,6 +1254,32 @@ class CustomerApiController extends Controller
             'success' => true,
             'review' => new ReviewResource($review),
             'message' => 'Thank you! Your review has been submitted for moderation.',
+        ]);
+    }
+
+    public function getReviewImage(Request $request, int $id)
+    {
+        $review = Review::findOrFail($id);
+
+        $viewer = Auth::guard('web')->user() ?? Auth::guard('sanctum')->user();
+        $isAuthor = $viewer instanceof User && (int) $viewer->id === (int) $review->user_id;
+        $isAdmin = Auth::guard('admin')->check();
+
+        if (!$review->is_approved && !$isAuthor && !$isAdmin) {
+            abort(404);
+        }
+
+        if (!$review->image_path || !Storage::disk('local')->exists($review->image_path)) {
+            abort(404);
+        }
+
+        $mime = Storage::disk('local')->mimeType($review->image_path) ?: 'image/jpeg';
+        $cacheControl = $review->is_approved ? 'public, max-age=86400' : 'private, no-store';
+
+        return response()->file(Storage::disk('local')->path($review->image_path), [
+            'Content-Type' => $mime,
+            'X-Content-Type-Options' => 'nosniff',
+            'Cache-Control' => $cacheControl,
         ]);
     }
 

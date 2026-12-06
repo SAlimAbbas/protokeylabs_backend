@@ -14,6 +14,7 @@ class ReviewResource extends JsonResource
             'rating' => (int) $this->rating,
             'title' => $this->title,
             'body' => $this->body,
+            'image_url' => $this->image_url,
             'is_verified_buyer' => $this->order_id !== null,
             'admin_reply' => $this->admin_reply,
             'admin_replied_at' => $this->admin_replied_at?->toIso8601String(),
