@@ -25,6 +25,7 @@ use App\Models\User;
 use App\Services\AuditService;
 use App\Services\CloudinaryService;
 use App\Services\GoogleAuthService;
+use App\Services\NotificationService;
 use App\Services\OrderService;
 use App\Services\RazorpayPaymentService;
 use App\Services\SettingService;
@@ -48,7 +49,8 @@ class AdminApiController extends Controller
         protected GoogleAuthService $googleAuthService,
         protected OrderService $orderService,
         protected TotpService $totpService,
-        protected AuditService $auditService
+        protected AuditService $auditService,
+        protected NotificationService $notificationService
     ) {}
 
     public function login(Request $request): JsonResponse
@@ -652,9 +654,15 @@ class AdminApiController extends Controller
             return $product;
         });
 
+        $fresh = $product->load(['series', 'images', 'primaryImage', 'variations']);
+        $this->notificationService->checkAndNotifyProductStock($fresh);
+        foreach ($fresh->variations as $var) {
+            $this->notificationService->checkAndNotifyProductStock($fresh, $var);
+        }
+
         return response()->json([
             'success' => true,
-            'product' => $product->load(['series', 'images', 'primaryImage', 'variations']),
+            'product' => $fresh,
             'message' => 'Product created.',
         ]);
     }
@@ -731,9 +739,15 @@ class AdminApiController extends Controller
             }
         });
 
+        $fresh = $product->fresh(['series', 'images', 'primaryImage', 'variations']);
+        $this->notificationService->checkAndNotifyProductStock($fresh);
+        foreach ($fresh->variations as $var) {
+            $this->notificationService->checkAndNotifyProductStock($fresh, $var);
+        }
+
         return response()->json([
             'success' => true,
-            'product' => $product->fresh(['series', 'images', 'primaryImage', 'variations']),
+            'product' => $fresh,
             'message' => 'Product updated.',
         ]);
     }
@@ -932,9 +946,20 @@ class AdminApiController extends Controller
 
     public function toggleReviewApproved(int $id): JsonResponse
     {
-        $review = Review::findOrFail($id);
+        $review = Review::with('product:id,name,slug')->findOrFail($id);
         $review->is_approved = !$review->is_approved;
         $review->save();
+
+        if ($review->is_approved && $review->user_id) {
+            $this->notificationService->notifyUser(
+                userId: (int) $review->user_id,
+                type: 'review_approved',
+                title: 'Your review was published',
+                message: 'Your collector review on ' . ($review->product?->name ?? 'a figure') . ' is now live.',
+                link: $review->product ? "/shop/{$review->product->slug}" : '/shop',
+                data: ['review_id' => $review->id, 'product_id' => $review->product_id]
+            );
+        }
 
         return response()->json(['success' => true, 'is_approved' => $review->is_approved]);
     }
@@ -979,6 +1004,17 @@ class AdminApiController extends Controller
         $validated = $request->validated();
         $cor = CustomOrderRequest::findOrFail($id);
         $cor->update($validated);
+
+        if ($cor->user_id) {
+            $this->notificationService->notifyUser(
+                userId: (int) $cor->user_id,
+                type: 'commission_updated',
+                title: "Commission {$cor->reference_number} updated",
+                message: "Your custom commission ({$cor->character_name}) status is now {$cor->status}.",
+                link: '/custom-order',
+                data: ['custom_order_id' => $cor->id, 'status' => $cor->status]
+            );
+        }
 
         return response()->json(['success' => true, 'customOrder' => $cor, 'message' => 'Commission updated.']);
     }
@@ -1068,17 +1104,49 @@ class AdminApiController extends Controller
     public function getContactMessages(Request $request): JsonResponse
     {
         $perPage = min(48, max(1, (int) $request->input('per_page', 24)));
-        $messages = ContactMessage::latest()->paginate($perPage);
+        $query = ContactMessage::latest();
+        if ($request->boolean('unread_only')) {
+            $query->whereNull('read_at');
+        }
+        $messages = $query->paginate($perPage);
+        $unreadCount = ContactMessage::whereNull('read_at')->count();
 
         return response()->json([
             'success' => true,
             'messages' => $messages->items(),
+            'unread_count' => $unreadCount,
             'pagination' => [
                 'current_page' => $messages->currentPage(),
                 'last_page' => $messages->lastPage(),
                 'per_page' => $messages->perPage(),
                 'total' => $messages->total(),
             ],
+        ]);
+    }
+
+    public function markContactMessageRead(int $id): JsonResponse
+    {
+        $message = ContactMessage::findOrFail($id);
+        if (!$message->read_at) {
+            $message->read_at = now();
+            $message->save();
+        }
+
+        return response()->json([
+            'success' => true,
+            'contactMessage' => $message,
+            'unread_count' => ContactMessage::whereNull('read_at')->count(),
+        ]);
+    }
+
+    public function deleteContactMessage(int $id): JsonResponse
+    {
+        ContactMessage::findOrFail($id)->delete();
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Contact message deleted.',
+            'unread_count' => ContactMessage::whereNull('read_at')->count(),
         ]);
     }
 

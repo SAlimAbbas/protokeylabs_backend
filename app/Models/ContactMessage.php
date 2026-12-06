@@ -12,5 +12,10 @@ class ContactMessage extends Model
         'subject',
         'message',
         'ip_address',
+        'read_at',
+    ];
+
+    protected $casts = [
+        'read_at' => 'datetime',
     ];
 }

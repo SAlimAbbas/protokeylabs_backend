@@ -13,7 +13,9 @@ use App\Models\Product;
 use App\Models\Review;
 use App\Models\User;
 use App\Models\Wishlist;
+use App\Services\CaptchaService;
 use App\Services\GoogleAuthService;
+use App\Services\NotificationService;
 use App\Services\OrderService;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\JsonResponse;
@@ -35,11 +37,17 @@ class CustomerApiController extends Controller
 
     public function __construct(
         protected OrderService $orderService,
-        protected GoogleAuthService $googleAuthService
+        protected GoogleAuthService $googleAuthService,
+        protected CaptchaService $captchaService,
+        protected NotificationService $notificationService
     ) {}
 
     public function register(Request $request): JsonResponse
     {
+        $this->captchaService->verifyOrFail(
+            $request->input('captcha_id'),
+            $request->input('captcha_code')
+        );
         $validated = $request->validate([
             'name' => ['required', 'string', 'max:255'],
             'email' => ['required', 'email', 'max:255', 'unique:users,email'],
@@ -72,6 +80,21 @@ class CustomerApiController extends Controller
             Log::warning('Email verification send failed on register: ' . $e->getMessage());
         }
 
+        $this->notificationService->notifyAdmin(
+            type: 'new_customer',
+            title: "New customer: {$user->name}",
+            message: "{$user->name} ({$user->email}) registered a new collector account.",
+            link: '/admin/customers',
+            data: ['user_id' => $user->id]
+        );
+        $this->notificationService->notifyUser(
+            userId: $user->id,
+            type: 'account_welcome',
+            title: 'Welcome to ProtoKeyLabs',
+            message: 'Your collector account is ready. Track orders and notifications anytime from your account hub.',
+            link: '/shop'
+        );
+
         return response()->json([
             'success' => true,
             'user' => $this->formatUser($user),
@@ -83,6 +106,11 @@ class CustomerApiController extends Controller
 
     public function login(Request $request): JsonResponse
     {
+        $this->captchaService->verifyOrFail(
+            $request->input('captcha_id'),
+            $request->input('captcha_code')
+        );
+
         $validated = $request->validate([
             'email' => ['required', 'email'],
             'password' => ['required', 'string'],
@@ -240,7 +268,7 @@ class CustomerApiController extends Controller
         }
 
         $nonce = bin2hex(random_bytes(32));
-        $authUrl = $this->createGoogleAuthorizationUrl($safeRedirect, hash('sha256', $nonce));
+        $authUrl = $this->createGoogleAuthorizationUrl($safeRedirect, hash('sha256', $nonce), $request);
 
         return response()->json([
             'success' => true,
@@ -259,12 +287,28 @@ class CustomerApiController extends Controller
         }
 
         $nonce = bin2hex(random_bytes(32));
-        $authUrl = $this->createGoogleAuthorizationUrl($safeRedirect, hash('sha256', $nonce));
+        $authUrl = $this->createGoogleAuthorizationUrl($safeRedirect, hash('sha256', $nonce), $request);
 
         return redirect()->away($authUrl)->withCookie($this->makeOAuthNonceCookie($nonce, 10));
     }
 
-    protected function createGoogleAuthorizationUrl(string $safeRedirect, string $nonceHash): string
+    protected function resolveGoogleRedirectUri(?Request $request = null): string
+    {
+        $redirectUri = trim((string) config('services.google.redirect', '/api/auth/google/callback'));
+        if ($redirectUri === '') {
+            $redirectUri = '/api/auth/google/callback';
+        }
+        if (str_starts_with($redirectUri, '/')) {
+            if ($request) {
+                return rtrim($request->getSchemeAndHttpHost(), '/') . $redirectUri;
+            }
+            return url($redirectUri);
+        }
+
+        return $redirectUri;
+    }
+
+    protected function createGoogleAuthorizationUrl(string $safeRedirect, string $nonceHash, ?Request $request = null): string
     {
         $state = Str::random(40);
         $codeVerifier = Str::random(64);
@@ -276,10 +320,7 @@ class CustomerApiController extends Controller
             'nonce_hash' => $nonceHash,
         ], now()->addMinutes(10));
 
-        $redirectUri = config('services.google.redirect');
-        if (str_starts_with((string) $redirectUri, '/')) {
-            $redirectUri = url($redirectUri);
-        }
+        $redirectUri = $this->resolveGoogleRedirectUri($request);
 
         $params = [
             'client_id' => $this->googleAuthService->getClientId(),
@@ -325,10 +366,7 @@ class CustomerApiController extends Controller
         }
 
         try {
-            $redirectUri = config('services.google.redirect');
-            if (str_starts_with((string) $redirectUri, '/')) {
-                $redirectUri = url($redirectUri);
-            }
+            $redirectUri = $this->resolveGoogleRedirectUri($request);
 
             $tokenResponse = Http::asForm()->timeout(15)->post('https://oauth2.googleapis.com/token', [
                 'code' => $code,
@@ -502,7 +540,7 @@ class CustomerApiController extends Controller
             return $existingByEmail;
         }
 
-        return User::create([
+        $created = User::create([
             'name' => $claims['name'],
             'email' => $email,
             'google_id' => $sub,
@@ -511,6 +549,23 @@ class CustomerApiController extends Controller
             'is_active' => true,
             'email_verified_at' => now(),
         ]);
+
+        $this->notificationService->notifyAdmin(
+            type: 'new_customer',
+            title: "New customer (Google): {$created->name}",
+            message: "{$created->name} ({$created->email}) signed up via Google.",
+            link: '/admin/customers',
+            data: ['user_id' => $created->id]
+        );
+        $this->notificationService->notifyUser(
+            userId: $created->id,
+            type: 'account_welcome',
+            title: 'Welcome to ProtoKeyLabs',
+            message: 'Your Google account is linked and ready.',
+            link: '/shop'
+        );
+
+        return $created;
     }
 
     // =========================================================================
@@ -519,6 +574,10 @@ class CustomerApiController extends Controller
 
     public function forgotPassword(Request $request): JsonResponse
     {
+        $this->captchaService->verifyOrFail(
+            $request->input('captcha_id'),
+            $request->input('captcha_code')
+        );
         $validated = $request->validate([
             'email' => ['required', 'email'],
         ]);
@@ -1094,7 +1153,15 @@ class CustomerApiController extends Controller
             'is_approved' => false,
         ]);
 
-        $review->load('user:id,name,avatar');
+        $review->load('user:id,name,avatar', 'product:id,name');
+
+        $this->notificationService->notifyAdmin(
+            type: 'new_review',
+            title: "New review on " . ($review->product?->name ?? 'product'),
+            message: "{$user->name} rated " . ($review->rating) . "/5 and is awaiting moderation.",
+            link: '/admin/reviews',
+            data: ['review_id' => $review->id, 'product_id' => $productId]
+        );
 
         return response()->json([
             'success' => true,

@@ -22,11 +22,13 @@ use App\Models\OrderStatusHistory;
 use App\Models\Product;
 use App\Models\Series;
 use App\Models\User;
+use App\Services\CaptchaService;
 use App\Services\CloudinaryService;
 use App\Services\CollectionResolverService;
 use App\Services\CouponService;
 use App\Services\GoogleAuthService;
 use App\Services\HomeSectionService;
+use App\Services\NotificationService;
 use App\Services\OrderService;
 use App\Services\RazorpayPaymentService;
 use App\Services\SettingService;
@@ -48,7 +50,9 @@ class StorefrontApiController extends Controller
         protected GoogleAuthService $googleAuthService,
         protected CloudinaryService $cloudinaryService,
         protected HomeSectionService $homeSectionService,
-        protected CollectionResolverService $collectionResolver
+        protected CollectionResolverService $collectionResolver,
+        protected CaptchaService $captchaService,
+        protected NotificationService $notificationService
     ) {}
 
     public function home(): JsonResponse
@@ -368,6 +372,12 @@ class StorefrontApiController extends Controller
     public function checkout(CheckoutRequest $request): JsonResponse
     {
         $user = $this->resolveAuthenticatedCustomer($request);
+        if (!$user) {
+            $this->captchaService->verifyOrFail(
+                $request->input('captcha_id'),
+                $request->input('captcha_code')
+            );
+        }
         $validated = $request->validated();
 
         if ($validated['payment_method'] === 'razorpay') {
@@ -553,6 +563,11 @@ class StorefrontApiController extends Controller
 
     public function customOrder(CustomOrderRequestForm $request): JsonResponse
     {
+        $this->captchaService->verifyOrFail(
+            $request->input('captcha_id'),
+            $request->input('captcha_code')
+        );
+
         $validated = $request->validated();
         $user = $this->resolveAuthenticatedCustomer($request);
 
@@ -584,6 +599,14 @@ class StorefrontApiController extends Controller
             'status' => 'new',
         ]);
 
+        $this->notificationService->notifyAdmin(
+            type: 'new_commission',
+            title: "New custom commission: {$customOrder->character_name}",
+            message: "{$customOrder->name} requested a {$customOrder->size_preference} sculpt ({$customOrder->reference_number}).",
+            link: '/admin/custom-orders',
+            data: ['custom_order_id' => $customOrder->id, 'reference_number' => $customOrder->reference_number]
+        );
+
         return response()->json([
             'success' => true,
             'reference_number' => $customOrder->reference_number,
@@ -593,6 +616,11 @@ class StorefrontApiController extends Controller
 
     public function contact(ContactRequest $request): JsonResponse
     {
+        $this->captchaService->verifyOrFail(
+            $request->input('captcha_id'),
+            $request->input('captcha_code')
+        );
+
         $validated = $request->validated();
 
         $contactMessage = ContactMessage::create([
@@ -602,6 +630,14 @@ class StorefrontApiController extends Controller
             'message' => $validated['message'],
             'ip_address' => $request->ip(),
         ]);
+
+        $this->notificationService->notifyAdmin(
+            type: 'new_contact',
+            title: "Contact message: {$contactMessage->subject}",
+            message: "{$contactMessage->name} ({$contactMessage->email}) sent a contact inquiry.",
+            link: '/admin/contact-messages',
+            data: ['contact_message_id' => $contactMessage->id]
+        );
 
         $recipient = trim((string) $this->settingService->get(
             'support_email',

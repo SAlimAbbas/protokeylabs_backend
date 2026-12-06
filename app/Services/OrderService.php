@@ -36,7 +36,8 @@ class OrderService
         protected RazorpayPaymentService $paymentService,
         protected AuditService $auditService,
         protected ShippingService $shippingService,
-        protected CurrencyRateService $currencyRateService
+        protected CurrencyRateService $currencyRateService,
+        protected NotificationService $notificationService
     ) {}
 
     public function createOrder(array $data, ?User $user = null): Order
@@ -249,6 +250,27 @@ class OrderService
 
             if ($paymentMethod === 'cod') {
                 $this->dispatchOrderConfirmationEmail($order);
+            }
+
+            $this->notificationService->notifyAdmin(
+                type: 'new_order',
+                title: "New order {$order->order_number}",
+                message: "{$order->shipping_name} placed a " . strtoupper($order->payment_method) . ' order for $' . number_format((float) $order->total, 2) . ' USD.',
+                link: '/admin/orders',
+                data: ['order_id' => $order->id, 'order_number' => $order->order_number]
+            );
+
+            if ($order->user_id) {
+                $this->notificationService->notifyUser(
+                    userId: (int) $order->user_id,
+                    type: 'order_placed',
+                    title: "Order {$order->order_number} placed",
+                    message: $paymentMethod === 'cod'
+                        ? "Your COD order {$order->order_number} is confirmed and queued for packing."
+                        : "Your order {$order->order_number} has been created and is awaiting payment.",
+                    link: "/account/orders/{$order->order_number}",
+                    data: ['order_id' => $order->id, 'order_number' => $order->order_number]
+                );
             }
 
             return $order;
@@ -465,6 +487,25 @@ class OrderService
 
                 $this->dispatchOrderConfirmationEmail($order);
 
+                $this->notificationService->notifyAdmin(
+                    type: 'payment_captured',
+                    title: "Payment received for {$order->order_number}",
+                    message: 'Online payment of $' . number_format((float) $order->total, 2) . ' USD was captured.',
+                    link: '/admin/orders',
+                    data: ['order_id' => $order->id, 'order_number' => $order->order_number]
+                );
+
+                if ($order->user_id) {
+                    $this->notificationService->notifyUser(
+                        userId: (int) $order->user_id,
+                        type: 'payment_confirmed',
+                        title: "Payment confirmed for {$order->order_number}",
+                        message: "We received your payment for order {$order->order_number}. Preparation is underway.",
+                        link: "/account/orders/{$order->order_number}",
+                        data: ['order_id' => $order->id, 'order_number' => $order->order_number]
+                    );
+                }
+
                 return ['outcome' => 'confirmed', 'order' => $order];
             }
 
@@ -542,6 +583,14 @@ class OrderService
                 targetType: 'order',
                 targetId: $order->id,
                 metadata: ['order_number' => $order->order_number, 'payment_id' => $paymentId]
+            );
+
+            $this->notificationService->notifyAdmin(
+                type: 'refund_required',
+                title: "Manual refund required: {$order->order_number}",
+                message: "A late payment ({$paymentId}) arrived on {$order->status} order {$order->order_number} and automatic refund failed.",
+                link: '/admin/orders',
+                data: ['order_id' => $order->id, 'order_number' => $order->order_number]
             );
 
             return ['outcome' => 'late_payment_needs_refund', 'order' => $order];
@@ -637,6 +686,26 @@ class OrderService
                 'note' => $reason ?: 'Cancelled by customer request.',
                 'admin_user_id' => $admin?->id,
             ]);
+
+            if ($admin === null) {
+                $this->notificationService->notifyAdmin(
+                    type: 'order_cancelled',
+                    title: "Order cancelled: {$locked->order_number}",
+                    message: "{$locked->shipping_name} cancelled order {$locked->order_number}.",
+                    link: '/admin/orders',
+                    data: ['order_id' => $locked->id, 'order_number' => $locked->order_number]
+                );
+            }
+            if ($locked->user_id) {
+                $this->notificationService->notifyUser(
+                    userId: (int) $locked->user_id,
+                    type: 'order_status_updated',
+                    title: "Order {$locked->order_number} cancelled",
+                    message: $reason ?: "Order {$locked->order_number} has been cancelled.",
+                    link: "/account/orders/{$locked->order_number}",
+                    data: ['order_id' => $locked->id, 'order_number' => $locked->order_number, 'status' => 'cancelled']
+                );
+            }
 
             return true;
         });
@@ -736,6 +805,17 @@ class OrderService
                 metadata: ['from' => $fromStatus, 'to' => $toStatus],
                 request: $request
             );
+
+            if ($locked->user_id) {
+                $this->notificationService->notifyUser(
+                    userId: (int) $locked->user_id,
+                    type: 'order_status_updated',
+                    title: "Order {$locked->order_number}: " . ucfirst($toStatus),
+                    message: $note ?: "Your order {$locked->order_number} status updated from {$fromStatus} to {$toStatus}.",
+                    link: "/account/orders/{$locked->order_number}",
+                    data: ['order_id' => $locked->id, 'order_number' => $locked->order_number, 'status' => $toStatus]
+                );
+            }
 
             return $locked->fresh(['items', 'statusHistories', 'user:id,name,email']);
         });
@@ -946,6 +1026,21 @@ class OrderService
                 ],
                 request: $request
             );
+
+            if ($locked->user_id) {
+                $this->notificationService->notifyUser(
+                    userId: (int) $locked->user_id,
+                    type: 'order_shipped',
+                    title: "Tracking updated for {$locked->order_number}",
+                    message: "{$trackingData['shipping_carrier']} tracking #{$trackingData['tracking_number']} is now available.",
+                    link: "/account/orders/{$locked->order_number}",
+                    data: [
+                        'order_id' => $locked->id,
+                        'order_number' => $locked->order_number,
+                        'tracking_number' => $trackingData['tracking_number'],
+                    ]
+                );
+            }
 
             return $locked->fresh(['items', 'statusHistories', 'user:id,name,email']);
         });

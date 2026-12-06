@@ -52,6 +52,12 @@ return [
         'secret' => env('TURNSTILE_SECRET_KEY'),
     ],
 
+    'captcha' => [
+        'required' => env('CAPTCHA_REQUIRED') !== null
+            ? filter_var(env('CAPTCHA_REQUIRED'), FILTER_VALIDATE_BOOLEAN)
+            : null,
+    ],
+
     'countrystatecity' => [
         'key' => env('COUNTRYSTATECITY_API_KEY'),
     ],

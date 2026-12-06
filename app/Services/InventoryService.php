@@ -7,6 +7,7 @@ use App\Models\ProductVariation;
 
 class InventoryService
 {
+    public function __construct(protected NotificationService $notificationService) {}
     public function checkStock(int $productId, int $requestedQty, ?int $variationId = null): bool
     {
         if ($variationId !== null) {
@@ -47,6 +48,12 @@ class InventoryService
                     ->increment('stock_qty', $qty);
             }
             return false;
+        }
+
+        $freshProduct = Product::find($productId);
+        $freshVariation = $variationId !== null ? ProductVariation::find($variationId) : null;
+        if ($freshProduct) {
+            $this->notificationService->checkAndNotifyProductStock($freshProduct, $freshVariation);
         }
 
         return true;

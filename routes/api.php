@@ -3,8 +3,10 @@
 use App\Http\Controllers\Api\AdminApiController;
 use App\Http\Controllers\Api\AdminHomeContentController;
 use App\Http\Controllers\Api\AdminShippingController;
+use App\Http\Controllers\Api\CaptchaController;
 use App\Http\Controllers\Api\CustomerApiController;
 use App\Http\Controllers\Api\GeoCurrencyController;
+use App\Http\Controllers\Api\NotificationController;
 use App\Http\Controllers\Api\StorefrontApiController;
 use App\Http\Controllers\RazorpayWebhookController;
 use Illuminate\Support\Facades\Route;
@@ -42,6 +44,10 @@ Route::middleware(['throttle:geo', 'cache.headers.mode:public'])
 
 Route::get('/geo/detect', [GeoCurrencyController::class, 'detect'])
     ->middleware(['throttle:geo', 'cache.headers.mode:private'])
+    ->withoutMiddleware([\Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class]);
+
+Route::get('/captcha/challenge', [CaptchaController::class, 'challenge'])
+    ->middleware(['throttle:search', 'cache.headers.mode:private'])
     ->withoutMiddleware([\Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class]);
 
 Route::post('/products/{slug}/view', [StorefrontApiController::class, 'recordView'])
@@ -128,6 +134,10 @@ Route::middleware(['customer.auth', 'throttle:account', 'cache.headers.mode:priv
     Route::post('/addresses', [CustomerApiController::class, 'storeAddress']);
     Route::delete('/addresses/{id}', [CustomerApiController::class, 'deleteAddress']);
     Route::patch('/addresses/{id}/default', [CustomerApiController::class, 'setDefaultAddress']);
+
+    Route::get('/notifications', [NotificationController::class, 'customerIndex']);
+    Route::post('/notifications/read-all', [NotificationController::class, 'customerMarkAllRead']);
+    Route::post('/notifications/{id}/read', [NotificationController::class, 'customerMarkRead'])->whereNumber('id');
 });
 
 Route::post('/products/{productId}/reviews', [CustomerApiController::class, 'submitReview'])
@@ -178,6 +188,12 @@ Route::middleware('cache.headers.mode:private')->prefix('admin')->group(function
             ->whereNumber('index');
 
         Route::get('/contact-messages', [AdminApiController::class, 'getContactMessages']);
+        Route::patch('/contact-messages/{id}/read', [AdminApiController::class, 'markContactMessageRead'])->whereNumber('id');
+        Route::delete('/contact-messages/{id}', [AdminApiController::class, 'deleteContactMessage'])->whereNumber('id');
+
+        Route::get('/notifications', [NotificationController::class, 'adminIndex']);
+        Route::post('/notifications/read-all', [NotificationController::class, 'adminMarkAllRead']);
+        Route::post('/notifications/{id}/read', [NotificationController::class, 'adminMarkRead'])->whereNumber('id');
 
         Route::get('/series', [AdminApiController::class, 'getSeries']);
         Route::post('/series', [AdminApiController::class, 'storeSeries']);
