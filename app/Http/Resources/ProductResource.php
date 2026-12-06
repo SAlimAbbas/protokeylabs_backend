@@ -37,6 +37,7 @@ class ProductResource extends JsonResource
             'id' => $this->id,
             'series_id' => $this->series_id,
             'category_id' => $this->category_id,
+            'brand_id' => $this->brand_id,
             'name' => $this->name,
             'slug' => $this->slug,
             'short_description' => $this->short_description,
@@ -55,6 +56,25 @@ class ProductResource extends JsonResource
             'primary_image_url' => $primaryImg,
             'series' => new SeriesResource($this->whenLoaded('series')),
             'category' => new CategoryResource($this->whenLoaded('category')),
+            'brand' => $this->whenLoaded('brand', fn () => $this->brand ? [
+                'id' => $this->brand->id,
+                'name' => $this->brand->name,
+                'slug' => $this->brand->slug,
+            ] : null),
+            'attributes' => $this->whenLoaded('attributeValues', function () {
+                return $this->attributeValues
+                    ->filter(fn ($av) => $av->relationLoaded('attribute') && $av->attribute !== null)
+                    ->map(fn ($av) => [
+                        'id' => $av->id,
+                        'attribute_id' => $av->attribute_id,
+                        'attribute_name' => $av->attribute->name,
+                        'attribute_slug' => $av->attribute->slug,
+                        'attribute_type' => $av->attribute->type,
+                        'value' => $av->value,
+                        'slug' => $av->slug,
+                    ])
+                    ->values();
+            }),
             'images' => $images,
             'variations' => ProductVariationResource::collection($this->whenLoaded('variations')),
             'reviews' => ReviewResource::collection($this->whenLoaded('reviews')),

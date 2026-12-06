@@ -49,7 +49,9 @@ class CustomerApiController extends Controller
     {
         $this->captchaService->verifyOrFail(
             $request->input('captcha_id'),
-            $request->input('captcha_code')
+            $request->input('captcha_code'),
+            'captcha_code',
+            $request->input('captcha_token')
         );
         $validated = $request->validate([
             'name' => ['required', 'string', 'max:255'],
@@ -111,7 +113,9 @@ class CustomerApiController extends Controller
     {
         $this->captchaService->verifyOrFail(
             $request->input('captcha_id'),
-            $request->input('captcha_code')
+            $request->input('captcha_code'),
+            'captcha_code',
+            $request->input('captcha_token')
         );
 
         $validated = $request->validate([
@@ -579,7 +583,9 @@ class CustomerApiController extends Controller
     {
         $this->captchaService->verifyOrFail(
             $request->input('captcha_id'),
-            $request->input('captcha_code')
+            $request->input('captcha_code'),
+            'captcha_code',
+            $request->input('captcha_token')
         );
         $validated = $request->validate([
             'email' => ['required', 'email'],

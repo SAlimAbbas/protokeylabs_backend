@@ -30,6 +30,7 @@ use App\Services\GoogleAuthService;
 use App\Services\HomeSectionService;
 use App\Services\NotificationService;
 use App\Services\OrderService;
+use App\Services\ProductFilterService;
 use App\Services\RazorpayPaymentService;
 use App\Services\SettingService;
 use Illuminate\Http\JsonResponse;
@@ -52,7 +53,8 @@ class StorefrontApiController extends Controller
         protected HomeSectionService $homeSectionService,
         protected CollectionResolverService $collectionResolver,
         protected CaptchaService $captchaService,
-        protected NotificationService $notificationService
+        protected NotificationService $notificationService,
+        protected ProductFilterService $productFilterService
     ) {}
 
     public function home(): JsonResponse
@@ -82,104 +84,11 @@ class StorefrontApiController extends Controller
 
     public function products(Request $request): JsonResponse
     {
-        $filterKey = md5(json_encode([
-            'q' => $request->input('q') ?? $request->input('search') ?? $request->input('query'),
-            'ids' => $request->input('ids'),
-            'series' => $request->input('series'),
-            'category' => $request->input('category'),
-            'min_price' => $request->input('min_price'),
-            'max_price' => $request->input('max_price'),
-            'in_stock' => $request->boolean('in_stock'),
-            'on_sale' => $request->boolean('on_sale'),
-            'sort' => $request->input('sort', 'featured'),
-            'page' => max(1, (int) $request->input('page', 1)),
-            'per_page' => min(48, max(1, (int) $request->input('per_page', 12))),
-        ]));
+        $filters = $this->productFilterService->normalizeFilters($request);
+        $filterKey = md5(json_encode($filters));
 
-        $payload = Cache::flexible(CatalogCache::key('products', $filterKey), [30, 120], function () use ($request) {
-            $query = Product::with(['series', 'primaryImage', 'images', 'tags', 'variations'])->active();
-
-            $rawSearch = $request->input('q') ?? $request->input('search') ?? $request->input('query');
-            if (is_string($rawSearch) && trim($rawSearch) !== '') {
-                $search = mb_substr(trim($rawSearch), 0, 80);
-                $escaped = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $search);
-
-                $query->where(function ($q) use ($escaped) {
-                    $q->where('name', 'like', "%{$escaped}%")
-                        ->orWhere('short_description', 'like', "%{$escaped}%")
-                        ->orWhere('description', 'like', "%{$escaped}%")
-                        ->orWhereHas('series', fn ($sq) => $sq->where('name', 'like', "%{$escaped}%")->orWhere('slug', 'like', "%{$escaped}%"))
-                        ->orWhereHas('tags', fn ($tq) => $tq->where('name', 'like', "%{$escaped}%"));
-                });
-            }
-
-            if ($request->filled('ids')) {
-                $rawIds = is_array($request->ids) ? $request->ids : explode(',', (string) $request->ids);
-                $ids = array_slice(array_values(array_filter(array_map('intval', $rawIds), fn ($id) => $id > 0)), 0, 100);
-                if (!empty($ids)) {
-                    $query->whereIn('id', $ids);
-                } else {
-                    $query->whereRaw('1 = 0');
-                }
-            }
-
-            if ($request->filled('series')) {
-                $seriesSlugs = is_array($request->series) ? $request->series : explode(',', (string) $request->series);
-                $seriesSlugs = array_slice(array_filter(array_map('trim', $seriesSlugs)), 0, 20);
-                $query->whereHas('series', fn ($q) => $q->whereIn('slug', $seriesSlugs));
-            }
-
-            if ($request->filled('category')) {
-                $query->whereHas('category', fn ($q) => $q->where('slug', (string) $request->category));
-            }
-
-            if ($request->filled('min_price') && is_numeric($request->min_price)) {
-                $query->where('price', '>=', max(0, (float) $request->min_price));
-            }
-            if ($request->filled('max_price') && is_numeric($request->max_price)) {
-                $query->where('price', '<=', (float) $request->max_price);
-            }
-
-            if ($request->boolean('in_stock')) {
-                $query->where('stock_qty', '>', 0);
-            }
-
-            if ($request->boolean('on_sale')) {
-                $query->whereNotNull('compare_price')
-                    ->whereColumn('compare_price', '>', 'price');
-            }
-
-            $sort = $request->input('sort', 'featured');
-            match ($sort) {
-                'price_asc' => $query->orderBy('price', 'asc'),
-                'price_desc' => $query->orderBy('price', 'desc'),
-                'newest' => $query->orderBy('created_at', 'desc'),
-                'rating' => $query->withAvg('reviews', 'rating')->orderByDesc('reviews_avg_rating'),
-                default => $query->orderBy('sort_order')->orderBy('is_featured', 'desc'),
-            };
-
-            $perPage = min(48, max(1, (int) $request->input('per_page', 12)));
-            $paginator = $query->paginate($perPage);
-
-            $allSeries = Series::withCount(['products' => fn ($q) => $q->active()])
-                ->where('is_active', true)
-                ->orderBy('sort_order')
-                ->get();
-
-            $allCategories = Category::where('is_active', true)->orderBy('sort_order')->get();
-
-            return [
-                'success' => true,
-                'products' => [
-                    'data' => ProductResource::collection($paginator->items())->resolve(),
-                    'current_page' => $paginator->currentPage(),
-                    'last_page' => $paginator->lastPage(),
-                    'per_page' => $paginator->perPage(),
-                    'total' => $paginator->total(),
-                ],
-                'series' => SeriesResource::collection($allSeries)->resolve(),
-                'categories' => CategoryResource::collection($allCategories)->resolve(),
-            ];
+        $payload = Cache::flexible(CatalogCache::key('products', $filterKey), [30, 120], function () use ($filters) {
+            return $this->productFilterService->filterAndBuildFacets($filters);
         });
 
         return response()->json($payload);
@@ -191,10 +100,12 @@ class StorefrontApiController extends Controller
             $product = Product::with([
                 'series',
                 'category',
+                'brand',
                 'images',
                 'tags',
                 'reviews' => fn ($q) => $q->where('is_approved', true)->latest()->with('user:id,name,avatar'),
                 'variations',
+                'attributeValues.attribute',
             ])
                 ->where('slug', $slug)
                 ->active()
@@ -375,7 +286,9 @@ class StorefrontApiController extends Controller
         if (!$user) {
             $this->captchaService->verifyOrFail(
                 $request->input('captcha_id'),
-                $request->input('captcha_code')
+                $request->input('captcha_code'),
+                'captcha_code',
+                $request->input('captcha_token')
             );
         }
         $validated = $request->validated();
@@ -565,7 +478,9 @@ class StorefrontApiController extends Controller
     {
         $this->captchaService->verifyOrFail(
             $request->input('captcha_id'),
-            $request->input('captcha_code')
+            $request->input('captcha_code'),
+            'captcha_code',
+            $request->input('captcha_token')
         );
 
         $validated = $request->validated();
@@ -618,7 +533,9 @@ class StorefrontApiController extends Controller
     {
         $this->captchaService->verifyOrFail(
             $request->input('captcha_id'),
-            $request->input('captcha_code')
+            $request->input('captcha_code'),
+            'captcha_code',
+            $request->input('captcha_token')
         );
 
         $validated = $request->validated();

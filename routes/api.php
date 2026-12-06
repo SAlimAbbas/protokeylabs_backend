@@ -46,9 +46,14 @@ Route::get('/geo/detect', [GeoCurrencyController::class, 'detect'])
     ->middleware(['throttle:geo', 'cache.headers.mode:private'])
     ->withoutMiddleware([\Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class]);
 
-Route::get('/captcha/challenge', [CaptchaController::class, 'challenge'])
+Route::prefix('captcha')
     ->middleware(['throttle:search', 'cache.headers.mode:private'])
-    ->withoutMiddleware([\Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class]);
+    ->withoutMiddleware([\Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class])
+    ->group(function () {
+        Route::get('/challenge', [CaptchaController::class, 'challenge']);
+        Route::post('/verify', [CaptchaController::class, 'verify']);
+        Route::get('/audio/{captchaId}', [CaptchaController::class, 'audio']);
+    });
 
 Route::post('/products/{slug}/view', [StorefrontApiController::class, 'recordView'])
     ->middleware('throttle:public-read');

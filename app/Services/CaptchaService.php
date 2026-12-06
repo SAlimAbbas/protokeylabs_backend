@@ -3,15 +3,18 @@
 namespace App\Services;
 
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 class CaptchaService
 {
     private const CACHE_PREFIX = 'captcha:challenge:';
+    private const PROOF_PREFIX = 'captcha:proof:';
     private const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
     private const CODE_LENGTH = 5;
     private const TTL_SECONDS = 600;
+    private const PROOF_TTL_SECONDS = 300;
     private const MAX_ATTEMPTS = 5;
 
     public function isRequired(): bool
@@ -42,6 +45,7 @@ class CaptchaService
             self::CACHE_PREFIX . $captchaId,
             [
                 'digest' => $this->hashAnswer($code),
+                'encrypted_code' => Crypt::encryptString($code),
                 'attempts' => 0,
             ],
             now()->addSeconds(self::TTL_SECONDS)
@@ -55,15 +59,85 @@ class CaptchaService
     }
 
     /**
-     * Validate user-submitted CAPTCHA answer (single-use; burns on success or max failed tries).
+     * Validate user answer and mint a single-use pre-verification proof token (used by Verify button).
      */
-    public function verifyOrFail(?string $captchaId, ?string $answer, string $field = 'captcha_code'): void
+    public function verifyStandalone(?string $captchaId, ?string $answer, string $field = 'captcha_code'): string
+    {
+        $id = trim((string) $captchaId);
+        $this->consumeRawChallenge($id, $answer, $field);
+
+        $proofToken = bin2hex(random_bytes(24));
+        Cache::put(
+            self::PROOF_PREFIX . $proofToken,
+            $this->hashAnswer($id),
+            now()->addSeconds(self::PROOF_TTL_SECONDS)
+        );
+
+        return $proofToken;
+    }
+
+    /**
+     * Generate spoken PCM WAV audio stream matching the challenge characters.
+     */
+    public function renderAudioWav(string $captchaId): string
+    {
+        $id = trim($captchaId);
+        $stored = $id !== '' ? Cache::get(self::CACHE_PREFIX . $id) : null;
+        if (!is_array($stored) || empty($stored['encrypted_code'])) {
+            abort(404, 'Security challenge expired.');
+        }
+
+        try {
+            $code = strtoupper((string) Crypt::decryptString((string) $stored['encrypted_code']));
+        } catch (\Throwable) {
+            abort(404, 'Security audio unavailable.');
+        }
+
+        $pcmChunks = [];
+        // 150ms soft acoustic intro
+        $pcmChunks[] = $this->generateNoiseGapPcm(2400);
+
+        $audioDir = resource_path('captcha_audio');
+        $len = strlen($code);
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $code[$i];
+            $clipPath = $audioDir . DIRECTORY_SEPARATOR . "{$ch}.wav";
+            if (is_file($clipPath)) {
+                $wav = file_get_contents($clipPath);
+                if (is_string($wav) && strlen($wav) > 44) {
+                    $pcmChunks[] = $this->extractWavPcmData($wav);
+                }
+            }
+            $pcmChunks[] = $this->generateNoiseGapPcm(random_int(1600, 2400));
+        }
+
+        $pcmData = implode('', $pcmChunks);
+        return $this->wrapPcmAsWav($pcmData, 8000, 1, 16);
+    }
+
+    /**
+     * Validate user-submitted CAPTCHA answer or single-use pre-verified proof token.
+     */
+    public function verifyOrFail(?string $captchaId, ?string $answer, string $field = 'captcha_code', ?string $captchaToken = null): void
     {
         if (!$this->isRequired()) {
             return;
         }
 
         $id = trim((string) $captchaId);
+        $token = trim((string) $captchaToken);
+        if ($token !== '' && $id !== '') {
+            $expectedProof = Cache::pull(self::PROOF_PREFIX . $token);
+            if (is_string($expectedProof) && hash_equals($expectedProof, $this->hashAnswer($id))) {
+                return;
+            }
+        }
+
+        $this->consumeRawChallenge($id, $answer, $field);
+    }
+
+    protected function consumeRawChallenge(string $id, ?string $answer, string $field): void
+    {
         $cleanAnswer = strtoupper(preg_replace('/\s+/', '', (string) $answer) ?? '');
 
         if ($id === '' || $cleanAnswer === '') {
@@ -103,6 +177,49 @@ class CaptchaService
 
         // Single-use consumption
         Cache::forget($key);
+    }
+
+    protected function extractWavPcmData(string $wav): string
+    {
+        $offset = 12;
+        $totalLen = strlen($wav);
+        while ($offset + 8 <= $totalLen) {
+            $chunkId = substr($wav, $offset, 4);
+            $chunkSize = unpack('V', substr($wav, $offset + 4, 4))[1] ?? 0;
+            if ($chunkId === 'data') {
+                return substr($wav, $offset + 8, $chunkSize);
+            }
+            $offset += 8 + $chunkSize + ($chunkSize % 2);
+        }
+
+        return substr($wav, 44);
+    }
+
+    protected function generateNoiseGapPcm(int $bytes): string
+    {
+        // Subtle 16-bit low-amplitude floor noise
+        $samples = intdiv($bytes, 2);
+        $out = '';
+        for ($i = 0; $i < $samples; $i++) {
+            $val = random_int(-32, 32);
+            $out .= pack('v', $val & 0xFFFF);
+        }
+        return $out;
+    }
+
+    protected function wrapPcmAsWav(string $pcm, int $sampleRate, int $channels, int $bitsPerSample): string
+    {
+        $dataLen = strlen($pcm);
+        $byteRate = $sampleRate * $channels * intdiv($bitsPerSample, 8);
+        $blockAlign = $channels * intdiv($bitsPerSample, 8);
+        $header = 'RIFF'
+            . pack('V', 36 + $dataLen)
+            . 'WAVEfmt '
+            . pack('VvvVVvv', 16, 1, $channels, $sampleRate, $byteRate, $blockAlign, $bitsPerSample)
+            . 'data'
+            . pack('V', $dataLen);
+
+        return $header . $pcm;
     }
 
     protected function hashAnswer(string $code): string

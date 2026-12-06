@@ -24,6 +24,7 @@ class Product extends Model
         'materials_and_finish',
         'series_id',
         'category_id',
+        'brand_id',
         'price',
         'compare_price',
         'sku',
@@ -75,6 +76,17 @@ class Product extends Model
     public function category(): BelongsTo
     {
         return $this->belongsTo(Category::class);
+    }
+
+    public function brand(): BelongsTo
+    {
+        return $this->belongsTo(Brand::class);
+    }
+
+    public function attributeValues(): BelongsToMany
+    {
+        return $this->belongsToMany(AttributeValue::class, 'product_attribute_values', 'product_id', 'attribute_value_id')
+            ->with('attribute');
     }
 
     public function images(): HasMany

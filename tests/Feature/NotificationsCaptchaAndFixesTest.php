@@ -19,6 +19,8 @@ use App\Services\CaptchaService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
@@ -411,5 +413,107 @@ class NotificationsCaptchaAndFixesTest extends TestCase
         $this->getJson("/api/products/{$product->slug}")
             ->assertOk()
             ->assertJsonPath('product.reviews.0.image_url', $imageUrl);
+    }
+
+    public function test_captcha_audio_wav_and_standalone_verify_proof_token(): void
+    {
+        config()->set('services.captcha.required', true);
+
+        $challengeRes = $this->getJson('/api/captcha/challenge')->assertOk();
+        $captchaId = (string) $challengeRes->json('captcha_id');
+
+        $audioRes = $this->get("/api/captcha/audio/{$captchaId}")->assertOk();
+        $this->assertSame('audio/wav', $audioRes->headers->get('Content-Type'));
+        $wavBytes = $audioRes->getContent();
+        $this->assertStringStartsWith('RIFF', (string) $wavBytes);
+        $this->assertStringContainsString('WAVE', substr((string) $wavBytes, 0, 16));
+
+        $stored = Cache::get('captcha:challenge:' . $captchaId);
+        $plainCode = Crypt::decryptString($stored['encrypted_code']);
+
+        // Wrong answer on Verify endpoint fails 422
+        $this->postJson('/api/captcha/verify', [
+            'captcha_id' => $captchaId,
+            'captcha_code' => 'WRONG',
+        ])->assertStatus(422);
+
+        // Correct answer issues single-use proof token
+        $verifyRes = $this->postJson('/api/captcha/verify', [
+            'captcha_id' => $captchaId,
+            'captcha_code' => strtolower($plainCode),
+        ])->assertOk()->assertJsonPath('verified', true);
+
+        $proofToken = (string) $verifyRes->json('captcha_token');
+        $this->assertNotEmpty($proofToken);
+
+        // Contact form succeeds using pre-verified proof token
+        $this->postJson('/api/contact', [
+            'name' => 'Asha',
+            'email' => 'asha@example.com',
+            'subject' => 'Order Issue',
+            'message' => 'Testing verified token flow cleanly.',
+            'captcha_id' => $captchaId,
+            'captcha_token' => $proofToken,
+        ])->assertOk();
+
+        // Proof token is single-use: replaying it fails 422
+        $this->postJson('/api/contact', [
+            'name' => 'Asha',
+            'email' => 'asha@example.com',
+            'subject' => 'Order Issue',
+            'message' => 'Trying to replay proof token.',
+            'captcha_id' => $captchaId,
+            'captcha_token' => $proofToken,
+        ])->assertStatus(422);
+    }
+
+    public function test_eav_faceted_product_filter_service_and_seeder(): void
+    {
+        $this->seed(\Database\Seeders\FacetedCatalogSeeder::class);
+
+        // 1. Laptops category returns ONLY RAM & Processor facets (no Size/Fabric)
+        DB::enableQueryLog();
+        DB::flushQueryLog();
+        $laptopsRes = $this->getJson('/api/products?category=laptops')->assertOk();
+        $queryCount = count(DB::getQueryLog());
+        DB::disableQueryLog();
+
+        $this->assertLessThan(25, $queryCount, 'Expected bounded query count without N+1 queries.');
+
+        $laptopFilters = collect($laptopsRes->json('filters'))->pluck('slug')->all();
+        $this->assertSame(['ram', 'processor'], $laptopFilters);
+        $this->assertNotContains('size', $laptopFilters);
+        $this->assertNotContains('fabric', $laptopFilters);
+        $this->assertSame(4, $laptopsRes->json('products.total'));
+        $this->assertEquals(849.0, $laptopsRes->json('min_price'));
+        $this->assertEquals(1999.0, $laptopsRes->json('max_price'));
+        $this->assertSame(['asus', 'lenovo', 'apple'], collect($laptopsRes->json('brands'))->pluck('slug')->all());
+
+        // 2. T-Shirts category returns ONLY Size & Fabric facets (no RAM/Processor)
+        $teesRes = $this->getJson('/api/products?category=t-shirts')->assertOk();
+        $teeFilters = collect($teesRes->json('filters'))->pluck('slug')->all();
+        $this->assertSame(['size', 'fabric'], $teeFilters);
+        $this->assertSame(3, $teesRes->json('products.total'));
+
+        // 3. OR logic within same attribute group + multi-select self-exclusion keeps sibling options visible
+        $orRes = $this->getJson('/api/products?category=laptops&attributes[ram][]=8gb&attributes[ram][]=16gb')->assertOk();
+        $this->assertSame(3, $orRes->json('products.total'));
+
+        $ramOnlyRes = $this->getJson('/api/products?category=laptops&attributes[ram][]=16gb')->assertOk();
+        $this->assertSame(2, $ramOnlyRes->json('products.total'));
+        $ramGroup = collect($ramOnlyRes->json('filters'))->firstWhere('slug', 'ram');
+        $ramValSlugs = collect($ramGroup['values'] ?? [])->pluck('slug')->all();
+        $this->assertContains('8gb', $ramValSlugs);
+        $this->assertContains('16gb', $ramValSlugs);
+        $this->assertContains('32gb', $ramValSlugs);
+
+        // 4. AND logic across different groups (RAM = 16GB AND Brand = ASUS -> ASUS ROG Zephyrus G16 only)
+        $andRes = $this->getJson('/api/products?category=laptops&attributes[ram][]=16gb&brands[]=asus')->assertOk();
+        $this->assertSame(1, $andRes->json('products.total'));
+        $this->assertSame('asus-rog-zephyrus-16', $andRes->json('products.data.0.slug'));
+
+        // 5. Dynamic search matches EAV attribute value ("Cotton")
+        $searchRes = $this->getJson('/api/products?q=Cotton')->assertOk();
+        $this->assertSame(2, $searchRes->json('products.total'));
     }
 }

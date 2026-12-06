@@ -2,7 +2,10 @@
 
 namespace App\Providers;
 
+use App\Models\Attribute;
+use App\Models\AttributeValue;
 use App\Models\Banner;
+use App\Models\Brand;
 use App\Models\Category;
 use App\Models\Collection;
 use App\Models\CollectionProduct;
@@ -51,6 +54,9 @@ class AppServiceProvider extends ServiceProvider
             ShippingZone::class,
             ShippingZoneCountry::class,
             CurrencyRate::class,
+            Brand::class,
+            Attribute::class,
+            AttributeValue::class,
         ] as $modelClass) {
             $modelClass::observe(CatalogCacheObserver::class);
         }
