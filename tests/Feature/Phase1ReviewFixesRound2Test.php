@@ -186,6 +186,7 @@ class Phase1ReviewFixesRound2Test extends TestCase
             ->method('refundPayment')
             ->willReturnOnConsecutiveCalls('rfnd_after_fail_1', null);
         $this->app->instance(RazorpayPaymentService::class, $mock);
+        \App\Models\CurrencyRate::updateOrCreate(['code' => 'INR'], ['rate' => 1.0, 'fetched_at' => now()]);
 
         [$product, $variation] = $this->makeVariantProduct(50.0, 120.0, 5);
         $user = User::create([
@@ -314,6 +315,7 @@ class Phase1ReviewFixesRound2Test extends TestCase
         $mock->method('createRazorpayOrder')->willReturn('order_rzp_unpaid_4');
         $mock->expects($this->never())->method('refundPayment');
         $this->app->instance(RazorpayPaymentService::class, $mock);
+        \App\Models\CurrencyRate::updateOrCreate(['code' => 'INR'], ['rate' => 1.0, 'fetched_at' => now()]);
 
         [$product, $variation] = $this->makeVariantProduct(50.0, 120.0, 5);
         $user = User::create([

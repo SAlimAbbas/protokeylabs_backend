@@ -52,7 +52,6 @@ Route::prefix('captcha')
     ->group(function () {
         Route::get('/challenge', [CaptchaController::class, 'challenge']);
         Route::post('/verify', [CaptchaController::class, 'verify']);
-        Route::get('/audio/{captchaId}', [CaptchaController::class, 'audio']);
     });
 
 Route::post('/products/{slug}/view', [StorefrontApiController::class, 'recordView'])

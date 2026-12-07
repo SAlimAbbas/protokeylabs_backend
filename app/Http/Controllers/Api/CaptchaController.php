@@ -38,16 +38,4 @@ class CaptchaController extends Controller
             'message' => 'Security code verified.',
         ]);
     }
-
-    public function audio(string $captchaId)
-    {
-        $wav = $this->captchaService->renderAudioWav($captchaId);
-
-        return response($wav, 200, [
-            'Content-Type' => 'audio/wav',
-            'Content-Length' => (string) strlen($wav),
-            'Cache-Control' => 'private, no-store, no-cache',
-            'X-Content-Type-Options' => 'nosniff',
-        ]);
-    }
 }

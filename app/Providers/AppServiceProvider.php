@@ -26,6 +26,7 @@ use App\Services\SettingService;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Facades\URL;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
@@ -37,6 +38,20 @@ class AppServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        self::enforceTestingEnvironmentGuard(
+            envName: $this->app->environment(),
+            isCi: filter_var(env('CI', false), FILTER_VALIDATE_BOOLEAN)
+                || filter_var(env('GITHUB_ACTIONS', false), FILTER_VALIDATE_BOOLEAN),
+            sapi: PHP_SAPI,
+            isCliTestRunner: PHP_SAPI === 'cli' && (
+                defined('PHPUNIT_COMPOSER_INSTALL')
+                || class_exists(\PHPUnit\Framework\TestCase::class, false)
+                || (isset($_SERVER['argv'][1]) && $_SERVER['argv'][1] === 'test')
+            )
+        );
+
+        self::enforceConfiguredAppUrl($this->app->environment('production'), (string) config('app.url'));
+
         foreach ([
             Product::class,
             ProductImage::class,
@@ -169,5 +184,29 @@ class AppServiceProvider extends ServiceProvider
         RateLimiter::for('webhook', fn (Request $request) =>
             Limit::perMinute(300)->by($request->ip())->response($json429)
         );
+    }
+
+    public static function enforceTestingEnvironmentGuard(
+        string $envName,
+        bool $isCi,
+        string $sapi,
+        bool $isCliTestRunner
+    ): void {
+        if ($envName === 'testing' && !$isCi && !($sapi === 'cli' && $isCliTestRunner)) {
+            throw new \RuntimeException('APP_ENV=testing is refused outside CI or PHPUnit CLI execution.');
+        }
+    }
+
+    public static function enforceConfiguredAppUrl(bool $isProduction, string $appUrl): void
+    {
+        $trimmed = rtrim(trim($appUrl), '/');
+        if (!$isProduction || $trimmed === '') {
+            return;
+        }
+
+        URL::forceRootUrl($trimmed);
+        if (str_starts_with(strtolower($trimmed), 'https://')) {
+            URL::forceScheme('https');
+        }
     }
 }

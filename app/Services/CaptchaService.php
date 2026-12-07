@@ -24,11 +24,11 @@ class CaptchaService
             return (bool) $configured;
         }
 
-        return !app()->environment('testing') && !app()->runningUnitTests();
+        return !app()->environment('testing');
     }
 
     /**
-     * Generate a distorted alphanumeric PNG CAPTCHA challenge backed by server cache.
+     * Generate an alphanumeric PNG challenge backed by server cache (basic speed bump; rely on Turnstile + rate limits for abuse defense).
      *
      * @return array{captcha_id: string, image_data_url: string, expires_in: int}
      */
@@ -74,45 +74,6 @@ class CaptchaService
         );
 
         return $proofToken;
-    }
-
-    /**
-     * Generate spoken PCM WAV audio stream matching the challenge characters.
-     */
-    public function renderAudioWav(string $captchaId): string
-    {
-        $id = trim($captchaId);
-        $stored = $id !== '' ? Cache::get(self::CACHE_PREFIX . $id) : null;
-        if (!is_array($stored) || empty($stored['encrypted_code'])) {
-            abort(404, 'Security challenge expired.');
-        }
-
-        try {
-            $code = strtoupper((string) Crypt::decryptString((string) $stored['encrypted_code']));
-        } catch (\Throwable) {
-            abort(404, 'Security audio unavailable.');
-        }
-
-        $pcmChunks = [];
-        // 150ms soft acoustic intro
-        $pcmChunks[] = $this->generateNoiseGapPcm(2400);
-
-        $audioDir = resource_path('captcha_audio');
-        $len = strlen($code);
-        for ($i = 0; $i < $len; $i++) {
-            $ch = $code[$i];
-            $clipPath = $audioDir . DIRECTORY_SEPARATOR . "{$ch}.wav";
-            if (is_file($clipPath)) {
-                $wav = file_get_contents($clipPath);
-                if (is_string($wav) && strlen($wav) > 44) {
-                    $pcmChunks[] = $this->extractWavPcmData($wav);
-                }
-            }
-            $pcmChunks[] = $this->generateNoiseGapPcm(random_int(1600, 2400));
-        }
-
-        $pcmData = implode('', $pcmChunks);
-        return $this->wrapPcmAsWav($pcmData, 8000, 1, 16);
     }
 
     /**
@@ -177,49 +138,6 @@ class CaptchaService
 
         // Single-use consumption
         Cache::forget($key);
-    }
-
-    protected function extractWavPcmData(string $wav): string
-    {
-        $offset = 12;
-        $totalLen = strlen($wav);
-        while ($offset + 8 <= $totalLen) {
-            $chunkId = substr($wav, $offset, 4);
-            $chunkSize = unpack('V', substr($wav, $offset + 4, 4))[1] ?? 0;
-            if ($chunkId === 'data') {
-                return substr($wav, $offset + 8, $chunkSize);
-            }
-            $offset += 8 + $chunkSize + ($chunkSize % 2);
-        }
-
-        return substr($wav, 44);
-    }
-
-    protected function generateNoiseGapPcm(int $bytes): string
-    {
-        // Subtle 16-bit low-amplitude floor noise
-        $samples = intdiv($bytes, 2);
-        $out = '';
-        for ($i = 0; $i < $samples; $i++) {
-            $val = random_int(-32, 32);
-            $out .= pack('v', $val & 0xFFFF);
-        }
-        return $out;
-    }
-
-    protected function wrapPcmAsWav(string $pcm, int $sampleRate, int $channels, int $bitsPerSample): string
-    {
-        $dataLen = strlen($pcm);
-        $byteRate = $sampleRate * $channels * intdiv($bitsPerSample, 8);
-        $blockAlign = $channels * intdiv($bitsPerSample, 8);
-        $header = 'RIFF'
-            . pack('V', 36 + $dataLen)
-            . 'WAVEfmt '
-            . pack('VvvVVvv', 16, 1, $channels, $sampleRate, $byteRate, $blockAlign, $bitsPerSample)
-            . 'data'
-            . pack('V', $dataLen);
-
-        return $header . $pcm;
     }
 
     protected function hashAnswer(string $code): string
@@ -300,7 +218,7 @@ class CaptchaService
             imagedestroy($rotated);
         }
 
-        // Sinusoidal horizontal wave distortion for OCR resistance while staying crisp for humans
+        // Horizontal wave distortion for visual variation while staying readable to humans
         $warped = imagecreatetruecolor($width, $height);
         imagefilledrectangle($warped, 0, 0, $width - 1, $height - 1, $bg);
         $phase = random_int(0, 314) / 100.0;

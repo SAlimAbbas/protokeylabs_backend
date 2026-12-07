@@ -306,6 +306,13 @@ class CustomerApiController extends Controller
             $redirectUri = '/api/auth/google/callback';
         }
         if (str_starts_with($redirectUri, '/')) {
+            if (app()->environment('production')) {
+                $appUrl = rtrim((string) config('app.url', ''), '/');
+                if ($appUrl === '' || str_contains($appUrl, 'localhost') || str_contains($appUrl, '127.0.0.1')) {
+                    abort(503, 'Google OAuth redirect URI must be configured for production.');
+                }
+                return $appUrl . $redirectUri;
+            }
             if ($request) {
                 return rtrim($request->getSchemeAndHttpHost(), '/') . $redirectUri;
             }

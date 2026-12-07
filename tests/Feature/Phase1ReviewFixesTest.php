@@ -169,6 +169,7 @@ class Phase1ReviewFixesTest extends TestCase
             ]
         );
         $this->app->instance(RazorpayPaymentService::class, $mock);
+        \App\Models\CurrencyRate::updateOrCreate(['code' => 'INR'], ['rate' => 1.0, 'fetched_at' => now()]);
 
         $this->postJson('/api/payment/verify', [
             'order_number' => $order->order_number,
@@ -231,6 +232,7 @@ class Phase1ReviewFixesTest extends TestCase
             ->method('refundPayment')
             ->willReturnOnConsecutiveCalls('rfnd_auto_late_1', null);
         $this->app->instance(RazorpayPaymentService::class, $mock);
+        \App\Models\CurrencyRate::updateOrCreate(['code' => 'INR'], ['rate' => 1.0, 'fetched_at' => now()]);
 
         [$product, $variation] = $this->makeVariantProduct(50.0, 100.0, 5);
         $user = $this->makeUser('latebuyer@example.com');
@@ -400,6 +402,7 @@ class Phase1ReviewFixesTest extends TestCase
         $mock = $this->createMock(RazorpayPaymentService::class);
         $mock->method('refundPayment')->willReturnOnConsecutiveCalls(null, 'rfnd_retry_ok_1');
         $this->app->instance(RazorpayPaymentService::class, $mock);
+        \App\Models\CurrencyRate::updateOrCreate(['code' => 'INR'], ['rate' => 1.0, 'fetched_at' => now()]);
 
         [$product, $variation] = $this->makeVariantProduct(50.0, 120.0, 5);
         $user = $this->makeUser('adminflow@example.com');

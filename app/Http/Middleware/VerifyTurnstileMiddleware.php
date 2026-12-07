@@ -18,6 +18,12 @@ class VerifyTurnstileMiddleware
     {
         $secret = trim((string) config('services.turnstile.secret', ''));
         if ($secret === '') {
+            if (app()->environment('production')) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Security verification is not configured on this server.',
+                ], 503);
+            }
             return $next($request);
         }
 

@@ -415,18 +415,15 @@ class NotificationsCaptchaAndFixesTest extends TestCase
             ->assertJsonPath('product.reviews.0.image_url', $imageUrl);
     }
 
-    public function test_captcha_audio_wav_and_standalone_verify_proof_token(): void
+    public function test_captcha_audio_endpoint_removed_and_standalone_verify_proof_token(): void
     {
         config()->set('services.captcha.required', true);
 
         $challengeRes = $this->getJson('/api/captcha/challenge')->assertOk();
         $captchaId = (string) $challengeRes->json('captcha_id');
 
-        $audioRes = $this->get("/api/captcha/audio/{$captchaId}")->assertOk();
-        $this->assertSame('audio/wav', $audioRes->headers->get('Content-Type'));
-        $wavBytes = $audioRes->getContent();
-        $this->assertStringStartsWith('RIFF', (string) $wavBytes);
-        $this->assertStringContainsString('WAVE', substr((string) $wavBytes, 0, 16));
+        // Public static-clip audio endpoint removed so automated scripts cannot decode character audio
+        $this->getJson("/api/captcha/audio/{$captchaId}")->assertStatus(404);
 
         $stored = Cache::get('captcha:challenge:' . $captchaId);
         $plainCode = Crypt::decryptString($stored['encrypted_code']);

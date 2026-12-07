@@ -101,6 +101,7 @@ class Phase1ReviewFixesRound3Test extends TestCase
             'captured' => true,
         ]);
         $this->app->instance(RazorpayPaymentService::class, $mock);
+        \App\Models\CurrencyRate::updateOrCreate(['code' => 'INR'], ['rate' => 1.0, 'fetched_at' => now()]);
 
         [$product, $variation] = $this->makeVariantProduct(140.0, 5);
 

@@ -1180,21 +1180,15 @@ class OrderService
             $amount = (float) $order->display_total;
         } else {
             $rate = $this->currencyRateService->getRateForCurrency($gwCurrency);
-            if ($rate === null && !app()->runningUnitTests()) {
+            if ($rate === null) {
                 $this->currencyRateService->refreshRates();
                 $rate = $this->currencyRateService->getRateForCurrency($gwCurrency);
             }
             if ($rate === null) {
-                if (app()->runningUnitTests()) {
-                    $rate = 1.0;
-                    $amount = $usdTotal;
-                } else {
-                    throw new \RuntimeException("Exchange rate unavailable for payment gateway currency {$gwCurrency}.");
-                }
-            } else {
-                $decimals = $this->currencyRateService->currencyDecimals($gwCurrency);
-                $amount = round($usdTotal * $rate, $decimals);
+                throw new \RuntimeException("Exchange rate unavailable for payment gateway currency {$gwCurrency}.");
             }
+            $decimals = $this->currencyRateService->currencyDecimals($gwCurrency);
+            $amount = round($usdTotal * $rate, $decimals);
         }
 
         $subunits = $this->currencyRateService->toSubunits($amount, $gwCurrency);

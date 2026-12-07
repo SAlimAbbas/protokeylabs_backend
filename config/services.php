@@ -58,6 +58,12 @@ return [
             : null,
     ],
 
+    'admin' => [
+        'require_mfa' => env('ADMIN_REQUIRE_MFA') !== null
+            ? filter_var(env('ADMIN_REQUIRE_MFA'), FILTER_VALIDATE_BOOLEAN)
+            : null,
+    ],
+
     'countrystatecity' => [
         'key' => env('COUNTRYSTATECITY_API_KEY'),
     ],

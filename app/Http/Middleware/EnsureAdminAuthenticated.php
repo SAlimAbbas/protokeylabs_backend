@@ -38,6 +38,21 @@ class EnsureAdminAuthenticated
             }
         }
 
+        $requireMfa = config('services.admin.require_mfa') ?? app()->environment('production');
+        if (
+            $requireMfa
+            && (!$admin->mfa_enabled || empty($admin->mfa_secret))
+            && !$request->is('api/admin/auth/mfa/*')
+            && !$request->is('api/admin/auth/me')
+            && !$request->is('api/admin/auth/logout')
+        ) {
+            return response()->json([
+                'success' => false,
+                'mfa_setup_required' => true,
+                'message' => 'Multi-factor authentication must be enabled on your administrator account before accessing admin resources.',
+            ], 403);
+        }
+
         $request->attributes->set('admin_user', $admin);
 
         return $next($request);

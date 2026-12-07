@@ -19,6 +19,38 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
+        $middleware->trustHosts(at: static function (): array {
+            $hosts = [];
+            $addHost = static function (?string $candidate) use (&$hosts): void {
+                $val = trim((string) $candidate);
+                if ($val === '') {
+                    return;
+                }
+                if (str_contains($val, '://')) {
+                    $parsed = parse_url($val, PHP_URL_HOST);
+                    $val = is_string($parsed) ? $parsed : '';
+                } else {
+                    $val = explode(':', $val)[0];
+                }
+                $val = strtolower(trim($val));
+                if ($val !== '') {
+                    $hosts[$val] = '^' . preg_quote($val, '/') . '$';
+                }
+            };
+
+            $addHost((string) config('app.url'));
+            foreach (explode(',', (string) env('TRUSTED_HOSTS', '')) as $h) {
+                $addHost($h);
+            }
+            if (!app()->environment('production')) {
+                $addHost('localhost');
+                $addHost('127.0.0.1');
+            }
+
+            return array_values($hosts);
+        }, subdomains: false);
+
+        $middleware->prepend(\App\Http\Middleware\EnforceTrustedHosts::class);
         $middleware->statefulApi();
 
         $middleware->encryptCookies(except: ['pkl_oauth_nonce']);

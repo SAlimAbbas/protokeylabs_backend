@@ -25,12 +25,15 @@ class ProductFilterService
             ? mb_substr(trim($rawSearch), 0, 80)
             : null;
 
-        $category = $request->filled('category')
+        $rawCategory = $request->filled('category')
             ? trim((string) $request->input('category'))
             : null;
+        $category = ($rawCategory !== null && $rawCategory !== '' && mb_strlen($rawCategory) <= 80)
+            ? $rawCategory
+            : null;
 
-        $series = $this->normalizeSlugList($request->input('series'));
-        $brands = $this->normalizeSlugList($request->input('brands') ?? $request->input('brand'));
+        $series = $this->normalizeSlugList($request->input('series'), 20, 80);
+        $brands = $this->normalizeSlugList($request->input('brands') ?? $request->input('brand'), 20, 80);
 
         $rawPriceMin = $request->input('price_min') ?? $request->input('min_price');
         $rawPriceMax = $request->input('price_max') ?? $request->input('max_price');
@@ -43,7 +46,7 @@ class ProductFilterService
             $ids = array_slice(array_values(array_filter(array_map('intval', $rawIds), fn ($id) => $id > 0)), 0, 100);
         }
 
-        // Support attributes[ram][]=16gb, attributes[ram]=16gb,8gb, or JSON attributes
+        // Support attributes[ram][]=16gb, attributes[ram]=16gb,8gb, or JSON attributes (capped at 8 groups x 20 values, slugs <= 80 chars)
         $attributes = [];
         $rawAttributes = $request->input('attributes', []);
         if (is_string($rawAttributes)) {
@@ -53,12 +56,15 @@ class ProductFilterService
         if (is_array($rawAttributes)) {
             foreach ($rawAttributes as $attrSlug => $valInput) {
                 $cleanAttrSlug = trim((string) $attrSlug);
-                if ($cleanAttrSlug === '') {
+                if ($cleanAttrSlug === '' || mb_strlen($cleanAttrSlug) > 80) {
                     continue;
                 }
-                $vals = $this->normalizeSlugList($valInput);
+                $vals = $this->normalizeSlugList($valInput, 20, 80);
                 if (!empty($vals)) {
                     $attributes[$cleanAttrSlug] = $vals;
+                    if (count($attributes) >= 8) {
+                        break;
+                    }
                 }
             }
             ksort($attributes);
@@ -402,7 +408,7 @@ class ProductFilterService
         }, $result);
     }
 
-    protected function normalizeSlugList(mixed $input): array
+    protected function normalizeSlugList(mixed $input, int $maxItems = 20, int $maxLength = 80): array
     {
         if (is_array($input)) {
             $raw = $input;
@@ -418,11 +424,11 @@ class ProductFilterService
                 continue;
             }
             $val = trim((string) $item);
-            if ($val !== '') {
+            if ($val !== '' && mb_strlen($val) <= $maxLength) {
                 $cleaned[] = $val;
             }
         }
 
-        return array_values(array_unique(array_slice($cleaned, 0, 25)));
+        return array_values(array_slice(array_unique($cleaned), 0, $maxItems));
     }
 }
