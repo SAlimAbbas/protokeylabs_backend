@@ -333,9 +333,12 @@ class StorefrontApiController extends Controller
         }
 
         try {
+            $charge = $this->orderService->prepareRazorpayCharge($order);
             $razorpayOrderId = $this->razorpayService->createRazorpayOrder(
-                (float) $order->total,
-                $order->order_number
+                $charge['amount'],
+                $order->order_number,
+                $charge['currency'],
+                $charge['amount_subunits']
             );
             $order->razorpay_order_id = $razorpayOrderId;
             $order->save();
@@ -360,8 +363,11 @@ class StorefrontApiController extends Controller
             'payment_type' => 'razorpay',
             'razorpay_order_id' => $razorpayOrderId,
             'razorpay_key' => $this->razorpayService->getKeyId(),
-            'currency' => $this->razorpayService->getCurrency(),
-            'amount' => (int) round(((float) $order->total) * 100),
+            'currency' => $charge['currency'],
+            'amount' => $charge['amount_subunits'],
+            'gateway_currency' => $charge['currency'],
+            'gateway_amount' => $charge['amount'],
+            'gateway_fx_rate' => $charge['fx_rate'],
         ]);
     }
 
@@ -405,13 +411,13 @@ class StorefrontApiController extends Controller
         }
 
         $payment = $this->razorpayService->fetchPayment($validated['razorpay_payment_id']);
-        $expectedAmountPaise = (int) round(((float) $order->total) * 100);
+        $expected = $this->orderService->resolveExpectedGatewayCharge($order);
 
         if (
             !$payment
             || ($payment['order_id'] ?? null) !== $order->razorpay_order_id
-            || (int) ($payment['amount'] ?? -1) !== $expectedAmountPaise
-            || strtoupper((string) ($payment['currency'] ?? '')) !== $this->razorpayService->getCurrency()
+            || (int) ($payment['amount'] ?? -1) !== $expected['amount_subunits']
+            || strtoupper((string) ($payment['currency'] ?? '')) !== $expected['currency']
             || ($payment['status'] ?? '') !== 'captured'
         ) {
             return response()->json([

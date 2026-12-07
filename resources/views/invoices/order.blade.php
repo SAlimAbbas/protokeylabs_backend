@@ -93,6 +93,26 @@
             <td style="text-align: right;">${{ number_format($order->cod_charge, 2) }}</td>
         </tr>
         @endif
+        @php
+            $pdata = is_array($order->payment_data) ? $order->payment_data : [];
+            $gwCur = strtoupper((string) ($pdata['gateway_currency'] ?? ''));
+            $gwTotal = isset($pdata['gateway_amount']) ? (float) $pdata['gateway_amount'] : null;
+            $gwRate = isset($pdata['gateway_fx_rate']) ? (float) $pdata['gateway_fx_rate'] : null;
+        @endphp
+        @if($order->payment_method === 'razorpay' && $gwCur && $gwCur !== 'USD' && $gwTotal !== null)
+        @php
+            $gwDecimals = in_array($gwCur, ['JPY', 'KRW', 'VND', 'ISK', 'CLP', 'PYG', 'UGX', 'RWF']) ? 0 : (in_array($gwCur, ['KWD', 'BHD', 'OMR', 'JOD', 'TND']) ? 3 : 2);
+            $gwFxFormatted = rtrim(rtrim(number_format((float) ($gwRate ?? 1), 4, '.', ''), '0'), '.');
+        @endphp
+        <tr class="total-row">
+            <td>Total Charged ({{ $gwCur }}):</td>
+            <td style="text-align: right; color: #E8A03A;">{{ $gwCur }} {{ number_format($gwTotal, $gwDecimals) }}</td>
+        </tr>
+        <tr>
+            <td style="font-size: 11px; color: #333;">Order base total (USD, FX {{ $gwFxFormatted }})</td>
+            <td style="text-align: right; font-size: 11px; color: #333;">{{ number_format($order->total, 2) }} USD</td>
+        </tr>
+        @else
         <tr class="total-row">
             <td>Grand Total (USD):</td>
             <td style="text-align: right; color: #E8A03A;">${{ number_format($order->total, 2) }} USD</td>
@@ -101,6 +121,7 @@
             <td style="font-size: 11px; color: #333;">Order total</td>
             <td style="text-align: right; font-size: 11px; color: #333;">{{ number_format($order->total, 2) }} USD</td>
         </tr>
+        @endif
         @if($order->payment_method === 'cod')
         @php
             $cur = strtoupper((string) ($order->display_currency ?? 'USD'));

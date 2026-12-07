@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Services\CurrencyRateService;
 use App\Services\GeoService;
+use App\Services\RazorpayPaymentService;
 use App\Services\ShippingService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -14,7 +15,8 @@ class GeoCurrencyController extends Controller
     public function __construct(
         protected GeoService $geoService,
         protected CurrencyRateService $currencyRateService,
-        protected ShippingService $shippingService
+        protected ShippingService $shippingService,
+        protected RazorpayPaymentService $razorpayService
     ) {}
 
     public function shippingCountries(): JsonResponse
@@ -76,6 +78,7 @@ class GeoCurrencyController extends Controller
             'base' => $payload['base'],
             'fetched_at' => $payload['fetched_at'],
             'rates' => $payload['rates'],
+            'gateway_currency' => $this->razorpayService->getCurrency(),
         ]);
     }
 }

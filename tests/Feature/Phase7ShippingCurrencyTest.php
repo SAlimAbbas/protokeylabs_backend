@@ -13,6 +13,7 @@ use App\Models\Setting;
 use App\Models\ShippingZone;
 use App\Models\ShippingZoneCountry;
 use App\Models\User;
+use App\Services\RazorpayPaymentService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request as HttpRequest;
 use Illuminate\Support\Facades\Artisan;
@@ -595,5 +596,217 @@ class Phase7ShippingCurrencyTest extends TestCase
             ->assertJsonPath('quote.estimated_days_max', null)
             ->assertJsonPath('quote.shipping_options', [])
             ->assertJsonPath('quote.total', 79.99);
+    }
+
+    public function test_razorpay_gateway_converts_usd_to_inr_dynamically_and_switches_when_usd_enabled(): void
+    {
+        [$product, $variation] = $this->makeProduct(94.99, 10);
+        $buyer = $this->makeCustomer('p7-rzp-fx@example.com');
+        Sanctum::actingAs($buyer, ['customer'], 'sanctum');
+
+        $zone = ShippingZone::create([
+            'name' => 'India Domestic',
+            'standard_rate_usd' => 0.0,
+            'free_shipping_threshold_usd' => 50.0,
+            'estimated_days_min' => 3,
+            'estimated_days_max' => 5,
+            'cod_allowed' => false,
+            'is_active' => true,
+        ]);
+        ShippingZoneCountry::create([
+            'zone_id' => $zone->id,
+            'country_iso2' => 'IN',
+            'country_name' => 'India',
+        ]);
+
+        CurrencyRate::updateOrCreate(['code' => 'USD'], ['rate' => 1.0, 'fetched_at' => now()]);
+        CurrencyRate::updateOrCreate(['code' => 'INR'], ['rate' => 93.0681, 'fetched_at' => now()]);
+
+        // 1. INR-only Razorpay merchant mode (current live situation)
+        config()->set('services.razorpay.currency', 'INR');
+        config()->set('services.razorpay.online_enabled', true);
+
+        $capturedCreateCalls = [];
+        $capturedRefundCalls = [];
+        $mockPay = $this->createMock(RazorpayPaymentService::class);
+        $mockPay->method('isOnlineEnabled')->willReturn(true);
+        $mockPay->method('getKeyId')->willReturn('rzp_test_fx_key');
+        $mockPay->method('getCurrency')->willReturn('INR');
+        $mockPay->method('createRazorpayOrder')->willReturnCallback(
+            function (float $amount, string $receipt, ?string $currency = null, ?int $subunits = null) use (&$capturedCreateCalls) {
+                $capturedCreateCalls[] = compact('amount', 'receipt', 'currency', 'subunits');
+                return 'order_rzp_inr_' . count($capturedCreateCalls);
+            }
+        );
+        $mockPay->method('verifyPaymentSignature')->willReturn(true);
+        $mockPay->method('fetchPayment')->willReturnCallback(function (string $pid) {
+            if ($pid === 'pay_bad_usd_paise') {
+                return ['id' => $pid, 'order_id' => 'order_rzp_inr_1', 'amount' => 9499, 'currency' => 'INR', 'status' => 'captured', 'captured' => true];
+            }
+            return ['id' => $pid, 'order_id' => 'order_rzp_inr_1', 'amount' => 884054, 'currency' => 'INR', 'status' => 'captured', 'captured' => true];
+        });
+        $mockPay->method('refundPayment')->willReturnCallback(
+            function (string $paymentId, float $amount, ?string $currency = null, ?int $subunits = null) use (&$capturedRefundCalls) {
+                $capturedRefundCalls[] = compact('paymentId', 'amount', 'currency', 'subunits');
+                return 'rfnd_inr_fx_1';
+            }
+        );
+        $this->app->instance(RazorpayPaymentService::class, $mockPay);
+
+        // /api/currency/rates and /api/checkout/quote report INR gateway currency & converted total
+        $this->getJson('/api/currency/rates')
+            ->assertOk()
+            ->assertJsonPath('gateway_currency', 'INR');
+
+        $this->postJson('/api/checkout/quote', [
+            'items' => [['product_id' => $product->id, 'variation_id' => $variation->id, 'qty' => 1]],
+            'shipping_country_code' => 'IN',
+            'shipping_country' => 'India',
+            'shipping_method' => 'standard',
+            'payment_method' => 'razorpay',
+            'display_currency' => 'USD',
+        ])->assertOk()
+            ->assertJsonPath('quote.total', 94.99)
+            ->assertJsonPath('quote.gateway_currency', 'INR')
+            ->assertJsonPath('quote.gateway_total', 8840.54);
+
+        // Browsing in USD while RAZORPAY_CURRENCY=INR must STILL send converted 884054 paise (₹8,840.54), NOT 9499 paise!
+        $checkoutRes = $this->postJson('/api/checkout', [
+            'items' => [['product_id' => $product->id, 'variation_id' => $variation->id, 'qty' => 1]],
+            'shipping_name' => 'Test Collector',
+            'shipping_phone' => '+919569472191',
+            'shipping_address_line1' => '605/12 Bazar Road',
+            'shipping_city' => 'Raebareli',
+            'shipping_state' => 'UP',
+            'shipping_state_code' => 'UP',
+            'shipping_pincode' => '229001',
+            'shipping_country' => 'India',
+            'shipping_country_code' => 'IN',
+            'shipping_method' => 'standard',
+            'payment_method' => 'razorpay',
+            'display_currency' => 'USD',
+        ])->assertOk();
+
+        $checkoutRes->assertJsonPath('currency', 'INR')
+            ->assertJsonPath('amount', 884054)
+            ->assertJsonPath('gateway_currency', 'INR')
+            ->assertJsonPath('gateway_amount', 8840.54)
+            ->assertJsonPath('order.gateway_currency', 'INR')
+            ->assertJsonPath('order.gateway_total', 8840.54);
+
+        $this->assertCount(1, $capturedCreateCalls);
+        $this->assertEquals('INR', $capturedCreateCalls[0]['currency']);
+        $this->assertEquals(8840.54, $capturedCreateCalls[0]['amount']);
+        $this->assertEquals(884054, $capturedCreateCalls[0]['subunits']);
+
+        $orderNum = $checkoutRes->json('order_number');
+
+        // Unconverted USD subunits (9499) in INR must be rejected cleanly
+        $this->postJson('/api/payment/verify', [
+            'order_number' => $orderNum,
+            'razorpay_order_id' => 'order_rzp_inr_1',
+            'razorpay_payment_id' => 'pay_bad_usd_paise',
+            'razorpay_signature' => 'valid_sig',
+        ])->assertStatus(422);
+
+        // Exact converted paise (884054) in INR verifies and confirms order
+        $this->postJson('/api/payment/verify', [
+            'order_number' => $orderNum,
+            'razorpay_order_id' => 'order_rzp_inr_1',
+            'razorpay_payment_id' => 'pay_good_inr_1',
+            'razorpay_signature' => 'valid_sig',
+        ])->assertOk()
+            ->assertJsonPath('order.payment_status', 'paid');
+
+        // Invoice & confirmation email show actual INR charged amount even if live FX rate changes later
+        CurrencyRate::where('code', 'INR')->update(['rate' => 98.0]);
+        $freshInrOrder = Order::with('items')->where('order_number', $orderNum)->firstOrFail();
+        $this->get("/api/account/orders/{$orderNum}/invoice")
+            ->assertOk()
+            ->assertHeader('Content-Type', 'application/pdf');
+        $invoiceHtml = view('invoices.order', ['order' => $freshInrOrder])->render();
+        $this->assertStringContainsString('Total Charged (INR):', $invoiceHtml);
+        $this->assertStringContainsString('INR 8,840.54', $invoiceHtml);
+        $mailHtml = (new OrderConfirmationMail($freshInrOrder))->render();
+        $this->assertStringContainsString('Total Charged (INR): INR 8,840.54', $mailHtml);
+
+        // Cancelling refunds the snapshotted 884054 paise in INR
+        $this->postJson("/api/account/orders/{$orderNum}/cancel", ['reason' => 'Cancel FX test'])
+            ->assertOk();
+        $this->assertCount(1, $capturedRefundCalls);
+        $this->assertEquals('INR', $capturedRefundCalls[0]['currency']);
+        $this->assertEquals(884054, $capturedRefundCalls[0]['subunits']);
+    }
+
+    public function test_razorpay_gateway_uses_usd_directly_when_international_enabled(): void
+    {
+        [$product, $variation] = $this->makeProduct(94.99, 10);
+        $buyer = $this->makeCustomer('p7-rzp-usd@example.com');
+        Sanctum::actingAs($buyer, ['customer'], 'sanctum');
+
+        $zone = ShippingZone::create([
+            'name' => 'India Domestic',
+            'standard_rate_usd' => 0.0,
+            'free_shipping_threshold_usd' => 50.0,
+            'estimated_days_min' => 3,
+            'estimated_days_max' => 5,
+            'cod_allowed' => false,
+            'is_active' => true,
+        ]);
+        ShippingZoneCountry::create([
+            'zone_id' => $zone->id,
+            'country_iso2' => 'IN',
+            'country_name' => 'India',
+        ]);
+
+        CurrencyRate::updateOrCreate(['code' => 'USD'], ['rate' => 1.0, 'fetched_at' => now()]);
+        CurrencyRate::updateOrCreate(['code' => 'INR'], ['rate' => 93.0681, 'fetched_at' => now()]);
+
+        // Dynamically switch Razorpay to USD once international activation is enabled
+        config()->set('services.razorpay.currency', 'USD');
+        config()->set('services.razorpay.online_enabled', true);
+
+        $capturedCreateCalls = [];
+        $mockUsd = $this->createMock(RazorpayPaymentService::class);
+        $mockUsd->method('isOnlineEnabled')->willReturn(true);
+        $mockUsd->method('getKeyId')->willReturn('rzp_test_fx_key');
+        $mockUsd->method('getCurrency')->willReturn('USD');
+        $mockUsd->method('createRazorpayOrder')->willReturnCallback(
+            function (float $amount, string $receipt, ?string $currency = null, ?int $subunits = null) use (&$capturedCreateCalls) {
+                $capturedCreateCalls[] = compact('amount', 'receipt', 'currency', 'subunits');
+                return 'order_rzp_usd_1';
+            }
+        );
+        $this->app->instance(RazorpayPaymentService::class, $mockUsd);
+
+        $this->getJson('/api/currency/rates')
+            ->assertOk()
+            ->assertJsonPath('gateway_currency', 'USD');
+
+        $usdCheckout = $this->postJson('/api/checkout', [
+            'items' => [['product_id' => $product->id, 'variation_id' => $variation->id, 'qty' => 1]],
+            'shipping_name' => 'Test Collector',
+            'shipping_phone' => '+919569472191',
+            'shipping_address_line1' => '605/12 Bazar Road',
+            'shipping_city' => 'Raebareli',
+            'shipping_state' => 'UP',
+            'shipping_state_code' => 'UP',
+            'shipping_pincode' => '229001',
+            'shipping_country' => 'India',
+            'shipping_country_code' => 'IN',
+            'shipping_method' => 'standard',
+            'payment_method' => 'razorpay',
+            'display_currency' => 'INR',
+        ])->assertOk();
+
+        $usdCheckout->assertJsonPath('currency', 'USD')
+            ->assertJsonPath('amount', 9499)
+            ->assertJsonPath('gateway_currency', 'USD')
+            ->assertJsonPath('gateway_amount', 94.99);
+
+        $this->assertCount(1, $capturedCreateCalls);
+        $this->assertEquals('USD', $capturedCreateCalls[0]['currency']);
+        $this->assertEquals(94.99, $capturedCreateCalls[0]['amount']);
+        $this->assertEquals(9499, $capturedCreateCalls[0]['subunits']);
     }
 }

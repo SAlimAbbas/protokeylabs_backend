@@ -174,6 +174,38 @@ class CurrencyRateService
         ];
     }
 
+    public function getRateForCurrency(string $code): ?float
+    {
+        $upper = strtoupper(trim($code));
+        if ($upper === 'USD') {
+            return 1.0;
+        }
+        if (!preg_match('/^[A-Z]{3}$/', $upper)) {
+            return null;
+        }
+
+        $dbRate = CurrencyRate::where('code', $upper)->value('rate');
+        if ($dbRate !== null && (float) $dbRate > 0) {
+            return (float) $dbRate;
+        }
+
+        $stale = Cache::get(self::STALE_CACHE_KEY);
+        $staleRate = is_array($stale) ? ($stale['rates'][$upper] ?? null) : null;
+        if ($staleRate !== null && (float) $staleRate > 0) {
+            return (float) $staleRate;
+        }
+
+        return null;
+    }
+
+    public function toSubunits(float $amount, string $currency): int
+    {
+        $decimals = $this->currencyDecimals($currency);
+        $multiplier = 10 ** $decimals;
+
+        return (int) round($amount * $multiplier);
+    }
+
     public function currencyDecimals(string $code): int
     {
         $upper = strtoupper($code);

@@ -24,6 +24,15 @@ class OrderResource extends JsonResource
             'display_currency' => $this->display_currency ?: 'USD',
             'fx_rate' => $this->fx_rate !== null ? (float) $this->fx_rate : 1.0,
             'display_total' => $this->display_total !== null ? (float) $this->display_total : (float) $this->total,
+            'gateway_currency' => is_array($this->payment_data) && !empty($this->payment_data['gateway_currency'])
+                ? strtoupper((string) $this->payment_data['gateway_currency'])
+                : null,
+            'gateway_fx_rate' => is_array($this->payment_data) && isset($this->payment_data['gateway_fx_rate'])
+                ? (float) $this->payment_data['gateway_fx_rate']
+                : null,
+            'gateway_total' => is_array($this->payment_data) && isset($this->payment_data['gateway_amount'])
+                ? (float) $this->payment_data['gateway_amount']
+                : null,
             'coupon_code' => $this->coupon_code,
             'shipping_name' => $this->shipping_name,
             'shipping_phone' => $this->shipping_phone,

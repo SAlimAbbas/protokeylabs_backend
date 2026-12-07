@@ -49,16 +49,17 @@ class RazorpayPaymentService
         return $this->currency;
     }
 
-    public function createRazorpayOrder(float $amount, string $receipt, ?string $currency = null): string
+    public function createRazorpayOrder(float $amount, string $receipt, ?string $currency = null, ?int $amountSubunits = null): string
     {
         if (!$this->isOnlineEnabled()) {
             throw new \RuntimeException('Online payment gateway is disabled or not configured.');
         }
 
         $orderCurrency = strtoupper($currency ?: $this->currency);
+        $subunits = $amountSubunits ?? $this->toSubunits($amount, $orderCurrency);
         $razorpayOrder = $this->api->order->create([
             'receipt' => $receipt,
-            'amount' => (int) round($amount * 100),
+            'amount' => $subunits,
             'currency' => $orderCurrency,
             'payment_capture' => 1,
         ]);
@@ -122,7 +123,7 @@ class RazorpayPaymentService
         return hash_equals($expected, $signature);
     }
 
-    public function refundPayment(string $paymentId, float $amount): ?string
+    public function refundPayment(string $paymentId, float $amount, ?string $currency = null, ?int $amountSubunits = null): ?string
     {
         if (!$this->isConfigured()) {
             return null;
@@ -130,11 +131,23 @@ class RazorpayPaymentService
 
         try {
             $payment = $this->api->payment->fetch($paymentId);
-            $refund = $payment->refund(['amount' => (int) round($amount * 100)]);
+            $refundCurrency = strtoupper((string) ($currency ?: ($payment['currency'] ?? $this->currency)));
+            $subunits = $amountSubunits ?? $this->toSubunits($amount, $refundCurrency);
+            $refund = $payment->refund(['amount' => $subunits]);
 
             return !empty($refund['id']) ? (string) $refund['id'] : null;
         } catch (\Throwable $e) {
             return null;
         }
+    }
+
+    protected function toSubunits(float $amount, string $currency): int
+    {
+        $upper = strtoupper(trim($currency));
+        $decimals = in_array($upper, ['JPY', 'KRW', 'VND', 'ISK', 'CLP', 'PYG', 'UGX', 'RWF'], true)
+            ? 0
+            : (in_array($upper, ['KWD', 'BHD', 'OMR', 'JOD', 'TND'], true) ? 3 : 2);
+
+        return (int) round($amount * (10 ** $decimals));
     }
 }

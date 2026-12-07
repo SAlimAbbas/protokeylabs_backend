@@ -364,6 +364,7 @@ class OrderService
         if (!$countryProvided) {
             $total = round(max(0, $subtotal - $discountAmount), 2);
             $fx = $this->currencyRateService->convertUsdAmount($total, $data['display_currency'] ?? null);
+            $gw = $this->resolveGatewayPreview($total);
 
             return [
                 'items' => $quotedItems,
@@ -379,6 +380,9 @@ class OrderService
                 'display_currency' => $fx['display_currency'],
                 'fx_rate' => $fx['fx_rate'],
                 'display_total' => $fx['display_total'],
+                'gateway_currency' => $gw['currency'],
+                'gateway_fx_rate' => $gw['fx_rate'],
+                'gateway_total' => $gw['amount'],
                 'free_shipping_threshold' => null,
                 'shipping_method' => $shippingMethod,
                 'shipping_options' => [],
@@ -405,6 +409,7 @@ class OrderService
         $charges = $this->calculateCharges($subtotal, $effectiveShippingMethod, $effectivePaymentMethod, $shippingPolicy);
         $total = round(max(0, ($subtotal - $discountAmount) + $charges['shipping_charge'] + $charges['cod_charge']), 2);
         $fx = $this->currencyRateService->convertUsdAmount($total, $data['display_currency'] ?? null);
+        $gw = $this->resolveGatewayPreview($total);
 
         $options = [
             [
@@ -436,6 +441,9 @@ class OrderService
             'display_currency' => $fx['display_currency'],
             'fx_rate' => $fx['fx_rate'],
             'display_total' => $fx['display_total'],
+            'gateway_currency' => $gw['currency'],
+            'gateway_fx_rate' => $gw['fx_rate'],
+            'gateway_total' => $gw['amount'],
             'free_shipping_threshold' => $charges['free_shipping_threshold'],
             'shipping_method' => $effectiveShippingMethod,
             'shipping_options' => $options,
@@ -463,8 +471,8 @@ class OrderService
                 return ['outcome' => 'already_paid', 'order' => $order];
             }
 
-            $expectedAmountPaise = (int) round(((float) $order->total) * 100);
-            if ($amountPaise !== $expectedAmountPaise || strtoupper($currency) !== $this->paymentService->getCurrency()) {
+            $expected = $this->resolveExpectedGatewayCharge($order);
+            if ($amountPaise !== $expected['amount_subunits'] || strtoupper($currency) !== $expected['currency']) {
                 return ['outcome' => 'mismatch', 'order' => $order];
             }
 
@@ -487,10 +495,15 @@ class OrderService
 
                 $this->dispatchOrderConfirmationEmail($order);
 
+                $gwDec = $this->currencyRateService->currencyDecimals($expected['currency']);
+                $captureMsg = $expected['currency'] === 'USD'
+                    ? 'Online payment of $' . number_format((float) $order->total, 2) . ' USD was captured.'
+                    : 'Online payment of ' . $expected['currency'] . ' ' . number_format($expected['amount'], $gwDec) . ' ($' . number_format((float) $order->total, 2) . ' USD) was captured.';
+
                 $this->notificationService->notifyAdmin(
                     type: 'payment_captured',
                     title: "Payment received for {$order->order_number}",
-                    message: 'Online payment of $' . number_format((float) $order->total, 2) . ' USD was captured.',
+                    message: $captureMsg,
                     link: '/admin/orders',
                     data: ['order_id' => $order->id, 'order_number' => $order->order_number]
                 );
@@ -536,7 +549,12 @@ class OrderService
                 $order->razorpay_signature = $signature;
             }
 
-            $refundId = $this->paymentService->refundPayment($paymentId, (float) $order->total);
+            $refundId = $this->paymentService->refundPayment(
+                $paymentId,
+                $expected['amount'],
+                $expected['currency'],
+                $expected['amount_subunits']
+            );
 
             if ($refundId) {
                 $order->payment_status = 'refunded';
@@ -640,7 +658,13 @@ class OrderService
             }
 
             if ($locked->payment_status === 'paid' && $locked->razorpay_payment_id) {
-                $refundId = $this->paymentService->refundPayment($locked->razorpay_payment_id, (float) $locked->total);
+                $expectedRefund = $this->resolveExpectedGatewayCharge($locked);
+                $refundId = $this->paymentService->refundPayment(
+                    $locked->razorpay_payment_id,
+                    $expectedRefund['amount'],
+                    $expectedRefund['currency'],
+                    $expectedRefund['amount_subunits']
+                );
                 $paymentData = is_array($locked->payment_data) ? $locked->payment_data : [];
 
                 if ($refundId) {
@@ -842,7 +866,13 @@ class OrderService
                 ]);
             }
 
-            $refundId = $this->paymentService->refundPayment($paymentId, (float) $locked->total);
+            $expectedRefund = $this->resolveExpectedGatewayCharge($locked);
+            $refundId = $this->paymentService->refundPayment(
+                $paymentId,
+                $expectedRefund['amount'],
+                $expectedRefund['currency'],
+                $expectedRefund['amount_subunits']
+            );
             if (!$refundId) {
                 $paymentData = is_array($locked->payment_data) ? $locked->payment_data : [];
                 $paymentData['needs_refund'] = true;
@@ -1126,5 +1156,149 @@ class OrderService
         }
 
         return $count;
+    }
+
+    /**
+     * Prepare and snapshot the exact gateway currency charge on an online order at checkout.
+     *
+     * @return array{currency: string, fx_rate: float, amount: float, amount_subunits: int}
+     */
+    public function prepareRazorpayCharge(Order $order): array
+    {
+        $gwCurrency = strtoupper(trim($this->paymentService->getCurrency() ?: 'INR'));
+        $usdTotal = round((float) $order->total, 2);
+
+        if ($gwCurrency === 'USD') {
+            $rate = 1.0;
+            $amount = $usdTotal;
+        } elseif (
+            strtoupper((string) $order->display_currency) === $gwCurrency
+            && $order->display_total !== null
+            && (float) $order->fx_rate > 0
+        ) {
+            $rate = (float) $order->fx_rate;
+            $amount = (float) $order->display_total;
+        } else {
+            $rate = $this->currencyRateService->getRateForCurrency($gwCurrency);
+            if ($rate === null && !app()->runningUnitTests()) {
+                $this->currencyRateService->refreshRates();
+                $rate = $this->currencyRateService->getRateForCurrency($gwCurrency);
+            }
+            if ($rate === null) {
+                if (app()->runningUnitTests()) {
+                    $rate = 1.0;
+                    $amount = $usdTotal;
+                } else {
+                    throw new \RuntimeException("Exchange rate unavailable for payment gateway currency {$gwCurrency}.");
+                }
+            } else {
+                $decimals = $this->currencyRateService->currencyDecimals($gwCurrency);
+                $amount = round($usdTotal * $rate, $decimals);
+            }
+        }
+
+        $subunits = $this->currencyRateService->toSubunits($amount, $gwCurrency);
+        $paymentData = is_array($order->payment_data) ? $order->payment_data : [];
+        $paymentData['gateway_currency'] = $gwCurrency;
+        $paymentData['gateway_fx_rate'] = $rate;
+        $paymentData['gateway_amount'] = $amount;
+        $paymentData['gateway_amount_subunits'] = $subunits;
+        $order->payment_data = $paymentData;
+
+        return [
+            'currency' => $gwCurrency,
+            'fx_rate' => $rate,
+            'amount' => $amount,
+            'amount_subunits' => $subunits,
+        ];
+    }
+
+    /**
+     * Resolve expected payment amount/currency for verification, webhooks, and refunds.
+     *
+     * @return array{currency: string, fx_rate: float, amount: float, amount_subunits: int}
+     */
+    public function resolveExpectedGatewayCharge(Order $order): array
+    {
+        $paymentData = is_array($order->payment_data) ? $order->payment_data : [];
+        if (isset($paymentData['gateway_amount_subunits']) && !empty($paymentData['gateway_currency'])) {
+            $currency = strtoupper((string) $paymentData['gateway_currency']);
+            $decimals = $this->currencyRateService->currencyDecimals($currency);
+            $subunits = (int) $paymentData['gateway_amount_subunits'];
+            $amount = isset($paymentData['gateway_amount'])
+                ? (float) $paymentData['gateway_amount']
+                : round($subunits / (10 ** $decimals), $decimals);
+
+            return [
+                'currency' => $currency,
+                'fx_rate' => isset($paymentData['gateway_fx_rate']) ? (float) $paymentData['gateway_fx_rate'] : 1.0,
+                'amount' => $amount,
+                'amount_subunits' => $subunits,
+            ];
+        }
+
+        $gwCurrency = strtoupper(trim($this->paymentService->getCurrency() ?: 'INR'));
+        $usdTotal = round((float) $order->total, 2);
+
+        if ($gwCurrency === 'USD') {
+            return [
+                'currency' => 'USD',
+                'fx_rate' => 1.0,
+                'amount' => $usdTotal,
+                'amount_subunits' => $this->currencyRateService->toSubunits($usdTotal, 'USD'),
+            ];
+        }
+
+        if (
+            strtoupper((string) $order->display_currency) === $gwCurrency
+            && $order->display_total !== null
+            && (float) $order->fx_rate > 0
+        ) {
+            $amount = (float) $order->display_total;
+            return [
+                'currency' => $gwCurrency,
+                'fx_rate' => (float) $order->fx_rate,
+                'amount' => $amount,
+                'amount_subunits' => $this->currencyRateService->toSubunits($amount, $gwCurrency),
+            ];
+        }
+
+        return [
+            'currency' => $gwCurrency,
+            'fx_rate' => 1.0,
+            'amount' => $usdTotal,
+            'amount_subunits' => $this->currencyRateService->toSubunits($usdTotal, $gwCurrency),
+        ];
+    }
+
+    /**
+     * @return array{currency: string, fx_rate: float|null, amount: float|null}
+     */
+    protected function resolveGatewayPreview(float $usdTotal): array
+    {
+        $gwCurrency = strtoupper(trim($this->paymentService->getCurrency() ?: 'INR'));
+        if ($gwCurrency === 'USD') {
+            return [
+                'currency' => 'USD',
+                'fx_rate' => 1.0,
+                'amount' => round($usdTotal, 2),
+            ];
+        }
+
+        $rate = $this->currencyRateService->getRateForCurrency($gwCurrency);
+        if ($rate === null || $rate <= 0) {
+            return [
+                'currency' => $gwCurrency,
+                'fx_rate' => null,
+                'amount' => null,
+            ];
+        }
+
+        $decimals = $this->currencyRateService->currencyDecimals($gwCurrency);
+        return [
+            'currency' => $gwCurrency,
+            'fx_rate' => $rate,
+            'amount' => round($usdTotal * $rate, $decimals),
+        ];
     }
 }

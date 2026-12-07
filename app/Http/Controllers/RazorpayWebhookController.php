@@ -89,15 +89,16 @@ class RazorpayWebhookController extends Controller
                 );
 
                 if ($result['outcome'] === 'mismatch') {
+                    $expected = $this->orderService->resolveExpectedGatewayCharge($order);
                     $this->auditService->log(
                         action: 'webhook.razorpay.amount_mismatch',
                         actorType: 'system',
                         targetType: 'order',
                         targetId: $order->id,
                         metadata: [
-                            'expected_amount' => (int) round(((float) $order->total) * 100),
+                            'expected_amount' => $expected['amount_subunits'],
                             'actual_amount' => $actualAmountPaise,
-                            'expected_currency' => $this->paymentService->getCurrency(),
+                            'expected_currency' => $expected['currency'],
                             'actual_currency' => $actualCurrency,
                         ],
                         request: $request
