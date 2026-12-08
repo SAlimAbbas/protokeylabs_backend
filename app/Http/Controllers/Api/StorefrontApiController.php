@@ -60,7 +60,29 @@ class StorefrontApiController extends Controller
     public function home(): JsonResponse
     {
         $payload = Cache::flexible(CatalogCache::key('home'), [60, 300], function () {
+            $this->settingService->preload([
+                'free_shipping_threshold',
+                'cod_enabled',
+                'store_name',
+                'home_short_video_enabled',
+                'home_short_video_url',
+                'home_short_video_poster',
+                'home_short_video_title',
+                'home_short_video_cta_label',
+                'home_short_video_cta_href',
+                'home_short_video_delay_ms',
+                'watermark_enabled',
+                'watermark_logo_public_id',
+                'watermark_opacity',
+                'watermark_position',
+                'watermark_scale_pct',
+            ]);
             $home = $this->homeSectionService->buildHomePayload();
+
+            $rawVideoUrl = trim((string) $this->settingService->get('home_short_video_url', ''));
+            $rawPosterUrl = trim((string) $this->settingService->get('home_short_video_poster', ''));
+            $videoUrl = $rawVideoUrl !== '' ? $this->cloudinaryService->applyWatermarkToUrl($rawVideoUrl) : null;
+            $posterUrl = $rawPosterUrl !== '' ? $this->cloudinaryService->applyWatermarkToUrl($rawPosterUrl) : null;
 
             return [
                 'success' => true,
@@ -75,6 +97,16 @@ class StorefrontApiController extends Controller
                     'currency' => $this->razorpayService->getCurrency(),
                     'store_name' => $this->settingService->get('store_name', 'ProtoKeyLabs'),
                     'google_configured' => $this->googleAuthService->isConfigured(),
+                    'short_video' => [
+                        'enabled' => filter_var($this->settingService->get('home_short_video_enabled', false), FILTER_VALIDATE_BOOLEAN)
+                            && $videoUrl !== null,
+                        'url' => $videoUrl,
+                        'poster' => $posterUrl,
+                        'title' => trim((string) $this->settingService->get('home_short_video_title', 'Inside ProtoKeyLabs')) ?: 'Inside ProtoKeyLabs',
+                        'cta_label' => trim((string) $this->settingService->get('home_short_video_cta_label', '')) ?: null,
+                        'cta_href' => trim((string) $this->settingService->get('home_short_video_cta_href', '/shop')) ?: '/shop',
+                        'delay_ms' => max(3000, min(15000, (int) $this->settingService->get('home_short_video_delay_ms', 5500))),
+                    ],
                 ],
             ];
         });
@@ -202,7 +234,7 @@ class StorefrontApiController extends Controller
                     'name' => $collection->name,
                     'slug' => $collection->slug,
                     'description' => $collection->description,
-                    'cover_image' => $collection->cover_image,
+                    'cover_image' => $this->cloudinaryService->applyWatermarkToUrl($collection->cover_image),
                     'type' => $collection->type,
                     'rule' => $collection->rule,
                 ],

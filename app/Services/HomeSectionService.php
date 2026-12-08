@@ -16,8 +16,14 @@ use App\Support\SafeLink;
 class HomeSectionService
 {
     public function __construct(
-        protected CollectionResolverService $collectionResolver
+        protected CollectionResolverService $collectionResolver,
+        protected ?CloudinaryService $cloudinaryService = null
     ) {}
+
+    protected function cloudinary(): CloudinaryService
+    {
+        return $this->cloudinaryService ??= app(CloudinaryService::class);
+    }
 
     /**
      * Build ordered, filtered banners and resolved homepage sections for GET /api/home.
@@ -73,8 +79,8 @@ class HomeSectionService
                 'id' => $b->id,
                 'title' => $b->title,
                 'alt' => $b->title,
-                'desktop_url' => $b->desktop_image,
-                'mobile_url' => $b->mobile_image,
+                'desktop_url' => $this->cloudinary()->applyWatermarkToUrl($b->desktop_image),
+                'mobile_url' => $this->cloudinary()->applyWatermarkToUrl($b->mobile_image),
                 'href' => $link['href'],
                 'external' => $link['external'],
                 'open_in_new_tab' => $link['open_in_new_tab'],
@@ -250,8 +256,8 @@ class HomeSectionService
                     );
                     $tiles[] = [
                         'label' => isset($tile['label']) ? trim((string) $tile['label']) : null,
-                        'desktop_url' => $desktopImg,
-                        'mobile_url' => trim((string) ($tile['mobile_image'] ?? '')) ?: $desktopImg,
+                        'desktop_url' => $this->cloudinary()->applyWatermarkToUrl($desktopImg),
+                        'mobile_url' => $this->cloudinary()->applyWatermarkToUrl(trim((string) ($tile['mobile_image'] ?? '')) ?: $desktopImg),
                         'alt' => trim((string) ($tile['alt'] ?? $tile['label'] ?? 'Promotional showcase')),
                         'href' => $link['href'],
                         'external' => $link['external'],
@@ -288,8 +294,8 @@ class HomeSectionService
                     'title' => $section->title,
                     'subtitle' => $section->subtitle,
                     'alt' => trim((string) ($config['alt'] ?? $section->title ?? 'Studio feature')),
-                    'desktop_url' => $desktopImg,
-                    'mobile_url' => $mobileImg,
+                    'desktop_url' => $this->cloudinary()->applyWatermarkToUrl($desktopImg),
+                    'mobile_url' => $this->cloudinary()->applyWatermarkToUrl($mobileImg),
                     'href' => $link['href'],
                     'external' => $link['external'],
                     'open_in_new_tab' => $link['open_in_new_tab'],
@@ -383,6 +389,39 @@ class HomeSectionService
                     'subtitle' => $section->subtitle ?: 'Submit reference art, choose scale and finish preferences, and request a sculpted quote from our workshop.',
                     'cta_label' => trim((string) ($config['cta_label'] ?? 'Request custom quote')) ?: 'Request custom quote',
                     'href' => $href,
+                ];
+
+            case 'workshop_gallery':
+                $images = [];
+                foreach (array_slice((array) ($config['images'] ?? []), 0, 24) as $entry) {
+                    if (!is_array($entry)) {
+                        continue;
+                    }
+                    $url = trim((string) ($entry['url'] ?? ''));
+                    if ($url === '' || !SafeLink::isValidCustomUrl($url)) {
+                        continue;
+                    }
+                    $aspect = (string) ($entry['aspect'] ?? 'auto');
+                    if (!in_array($aspect, ['auto', 'portrait', 'landscape', 'square'], true)) {
+                        $aspect = 'auto';
+                    }
+                    $images[] = [
+                        'url' => $this->cloudinary()->applyWatermarkToUrl($url),
+                        'caption' => isset($entry['caption']) && trim((string) $entry['caption']) !== ''
+                            ? mb_substr(trim((string) $entry['caption']), 0, 140)
+                            : null,
+                        'aspect' => $aspect,
+                    ];
+                }
+                if (empty($images)) {
+                    return null;
+                }
+                return [
+                    'id' => $section->id,
+                    'type' => 'workshop_gallery',
+                    'title' => $section->title ?: 'Inside our workshop',
+                    'subtitle' => $section->subtitle ?: '8K UV resin printing, post-curing, and multi-layer airbrush finishing in Kanpur.',
+                    'images' => $images,
                 ];
 
             default:

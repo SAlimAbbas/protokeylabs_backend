@@ -15,11 +15,33 @@ class CloudinaryService
         'protokeylabs/collections',
         'protokeylabs/custom-orders',
         'protokeylabs/reviews',
+        'protokeylabs/workshop',
+        'protokeylabs/videos',
+        'protokeylabs/watermark',
+    ];
+
+    public const WATERMARK_POSITIONS = [
+        'south_east',
+        'south_west',
+        'north_east',
+        'north_west',
+        'center',
     ];
 
     public const MAX_IMAGE_BYTES = 8 * 1024 * 1024;  // 8 MB
+    public const MAX_LOGO_BYTES = 4 * 1024 * 1024;   // 4 MB
     public const MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB
     public const MAX_IMAGE_DIMENSION = 8000;
+    public const MAX_SHORT_VIDEO_SECONDS = 60.0;
+
+    public function __construct(
+        protected ?SettingService $settingService = null
+    ) {}
+
+    protected function settings(): SettingService
+    {
+        return $this->settingService ?? app(SettingService::class);
+    }
 
     public function getCredentials(): array
     {
@@ -81,7 +103,102 @@ class CloudinaryService
         ];
     }
 
-    public function uploadMedia(UploadedFile $file, string $folder = 'protokeylabs/products'): array
+    public function buildWatermarkUrlSegment(): ?string
+    {
+        $settings = $this->settings();
+        $settings->preload([
+            'watermark_enabled',
+            'watermark_logo_public_id',
+            'watermark_opacity',
+            'watermark_position',
+            'watermark_scale_pct',
+        ]);
+
+        $enabled = filter_var($settings->get('watermark_enabled', false), FILTER_VALIDATE_BOOLEAN);
+        $logoPublicId = trim((string) $settings->get('watermark_logo_public_id', ''));
+
+        if (!$enabled || $logoPublicId === '') {
+            return null;
+        }
+
+        $opacity = max(10, min(100, (int) $settings->get('watermark_opacity', 70)));
+        $scalePct = max(8, min(45, (int) $settings->get('watermark_scale_pct', 18)));
+        $position = (string) $settings->get('watermark_position', 'south_east');
+        if (!in_array($position, self::WATERMARK_POSITIONS, true)) {
+            $position = 'south_east';
+        }
+
+        // Convert Cloudinary folder slashes to colons required by overlay layer identifiers.
+        $overlayId = str_replace('/', ':', $logoPublicId);
+        $scaleRatio = number_format(round($scalePct / 100, 2), 2, '.', '');
+
+        $applyParts = ['fl_layer_apply', 'fl_relative', "g_{$position}"];
+        if ($position !== 'center') {
+            $applyParts[] = 'x_20';
+            $applyParts[] = 'y_20';
+        }
+
+        return "l_{$overlayId}/c_scale,w_{$scaleRatio}/o_{$opacity}/" . implode(',', $applyParts);
+    }
+
+    public function applyWatermarkToUrl(?string $url): ?string
+    {
+        if ($url === null || $url === '') {
+            return $url;
+        }
+
+        if (!str_contains($url, 'res.cloudinary.com') || str_contains($url, '/protokeylabs/watermark/')) {
+            return $url;
+        }
+
+        // Avoid double-applying overlay layers if URL already contains a layer transform.
+        if (str_contains($url, 'fl_layer_apply') || str_contains($url, '/l_')) {
+            return $url;
+        }
+
+        $segment = $this->buildWatermarkUrlSegment();
+        if ($segment === null) {
+            return $url;
+        }
+
+        $marker = null;
+        if (str_contains($url, '/image/upload/')) {
+            $marker = '/image/upload/';
+        } elseif (str_contains($url, '/video/upload/')) {
+            $marker = '/video/upload/';
+        }
+
+        if ($marker === null) {
+            return $url;
+        }
+
+        $idx = strpos($url, $marker);
+        if ($idx === false) {
+            return $url;
+        }
+
+        $prefix = substr($url, 0, $idx + strlen($marker));
+        $rest = substr($url, $idx + strlen($marker));
+
+        if (preg_match('/^([^\/]+)\/(v\d+\/.*)$/', $rest, $matches)) {
+            return $prefix . $matches[1] . '/' . $segment . '/' . $matches[2];
+        }
+
+        return $prefix . $segment . '/' . $rest;
+    }
+
+    public function uploadWatermarkLogo(UploadedFile $file): array
+    {
+        if ((int) $file->getSize() > self::MAX_LOGO_BYTES) {
+            throw new \InvalidArgumentException('Watermark logo exceeds the 4 MB limit.');
+        }
+
+        return $this->uploadMedia($file, 'protokeylabs/watermark', [
+            'apply_watermark' => false,
+        ]);
+    }
+
+    public function uploadMedia(UploadedFile $file, string $folder = 'protokeylabs/products', array $options = []): array
     {
         $folder = $this->sanitizeFolder($folder);
         $creds = $this->getCredentials();
@@ -93,6 +210,10 @@ class CloudinaryService
         $mime = (string) $file->getMimeType();
         $isVideo = str_starts_with($mime, 'video/');
         $size = (int) $file->getSize();
+
+        if (($options['video_only'] ?? false) && !$isVideo) {
+            throw new \InvalidArgumentException('Uploaded file must be a vertical MP4, WEBM, or MOV video.');
+        }
 
         if ($isVideo && $size > self::MAX_VIDEO_BYTES) {
             throw new \InvalidArgumentException('Video file exceeds the 50 MB limit.');
@@ -120,18 +241,36 @@ class CloudinaryService
                 'url' => ['secure' => true],
             ]);
 
-            $result = $cloudinary->uploadApi()->upload($uploadPath, [
+            $uploadOptions = [
                 'folder' => $folder,
                 'public_id' => bin2hex(random_bytes(16)),
                 'resource_type' => $isVideo ? 'video' : 'image',
                 'allowed_formats' => $isVideo ? ['mp4', 'webm', 'mov'] : ['jpg', 'jpeg', 'png', 'webp'],
-            ]);
+            ];
+
+            $result = $cloudinary->uploadApi()->upload($uploadPath, $uploadOptions);
+
+            $duration = isset($result['duration']) ? (float) $result['duration'] : null;
+            $maxDuration = isset($options['max_duration']) ? (float) $options['max_duration'] : null;
+            if ($isVideo && $maxDuration !== null && $duration !== null && $duration > ($maxDuration + 1.0)) {
+                if (!empty($result['public_id'])) {
+                    try {
+                        $cloudinary->uploadApi()->destroy($result['public_id'], ['resource_type' => 'video']);
+                    } catch (\Throwable) {
+                        // Best-effort cleanup if duration exceeds limit
+                    }
+                }
+                throw new \InvalidArgumentException("Video duration ({$duration}s) exceeds the {$maxDuration}s maximum.");
+            }
 
             $secureUrl = $result['secure_url'] ?? $result['url'];
             $detectedType = ($result['resource_type'] ?? ($isVideo ? 'video' : 'image')) === 'video' ? 'video' : 'image';
             $thumbUrl = $detectedType === 'video'
                 ? preg_replace('/\.[^.]+$/', '.jpg', $secureUrl)
                 : $secureUrl;
+            $applyWatermark = ($options['apply_watermark'] ?? true)
+                && $folder !== 'protokeylabs/watermark'
+                && $this->buildWatermarkUrlSegment() !== null;
 
             return [
                 'success' => true,
@@ -140,8 +279,11 @@ class CloudinaryService
                 'public_id' => $result['public_id'] ?? null,
                 'media_type' => $detectedType,
                 'format' => $result['format'] ?? null,
+                'width' => $result['width'] ?? null,
+                'height' => $result['height'] ?? null,
                 'bytes' => $result['bytes'] ?? $size,
-                'duration' => $result['duration'] ?? null,
+                'duration' => $duration,
+                'watermarked' => $applyWatermark,
                 'provider' => 'cloudinary_sdk',
             ];
         } finally {

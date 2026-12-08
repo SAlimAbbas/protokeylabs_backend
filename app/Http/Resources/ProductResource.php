@@ -2,6 +2,7 @@
 
 namespace App\Http\Resources;
 
+use App\Services\CloudinaryService;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -9,9 +10,18 @@ class ProductResource extends JsonResource
 {
     public function toArray(Request $request): array
     {
-        $primaryImg = $this->whenLoaded('primaryImage', fn () => $this->primaryImage?->url);
+        $isAdmin = $request->is('api/admin/*');
+        $cld = $isAdmin ? null : app(CloudinaryService::class);
+
+        $primaryImg = null;
+        if ($this->relationLoaded('primaryImage')) {
+            $primaryImg = $this->primaryImage?->url;
+        }
         if ($primaryImg === null && $this->relationLoaded('images')) {
             $primaryImg = $this->images->firstWhere('is_primary', true)?->url ?? $this->images->first()?->url;
+        }
+        if ($cld && is_string($primaryImg)) {
+            $primaryImg = $cld->applyWatermarkToUrl($primaryImg);
         }
 
         $isDetail = $this->relationLoaded('reviews');

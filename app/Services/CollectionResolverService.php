@@ -182,12 +182,13 @@ class CollectionResolverService
                 continue;
             }
 
+            $coverUrl = $collection->cover_image ?: $firstProduct->primary_image_url;
             $tiles[] = [
                 'id' => $collection->id,
                 'name' => $collection->name,
                 'slug' => $collection->slug,
                 'description' => $collection->description,
-                'cover_image' => $collection->cover_image ?: $firstProduct->primary_image_url,
+                'cover_image' => app(CloudinaryService::class)->applyWatermarkToUrl($coverUrl),
                 'href' => '/collections/' . $collection->slug,
             ];
         }

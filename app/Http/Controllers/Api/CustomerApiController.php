@@ -1459,6 +1459,9 @@ class CustomerApiController extends Controller
             }
 
             $primaryImg = $product->primaryImage?->url ?? $product->images->first()?->url;
+            if (is_string($primaryImg)) {
+                $primaryImg = app(\App\Services\CloudinaryService::class)->applyWatermarkToUrl($primaryImg);
+            }
             $price = (float) $product->price;
             $stockQty = (int) $product->stock_qty;
 

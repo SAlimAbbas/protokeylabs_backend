@@ -2,6 +2,7 @@
 
 namespace App\Http\Resources;
 
+use App\Services\CloudinaryService;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -9,12 +10,16 @@ class ReviewResource extends JsonResource
 {
     public function toArray(Request $request): array
     {
+        $imageUrl = $request->is('api/admin/*')
+            ? $this->image_url
+            : app(CloudinaryService::class)->applyWatermarkToUrl($this->image_url);
+
         return [
             'id' => $this->id,
             'rating' => (int) $this->rating,
             'title' => $this->title,
             'body' => $this->body,
-            'image_url' => $this->image_url,
+            'image_url' => $imageUrl,
             'is_verified_buyer' => $this->order_id !== null,
             'admin_reply' => $this->admin_reply,
             'admin_replied_at' => $this->admin_replied_at?->toIso8601String(),

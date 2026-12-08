@@ -654,6 +654,26 @@ class AdminHomeContentController extends Controller
             }
         }
 
+        if ($type === 'workshop_gallery') {
+            $images = (array) ($cfg['images'] ?? []);
+            if (count($images) < 1 || count($images) > 24) {
+                throw ValidationException::withMessages(['config.images' => ['Add between 1 and 24 workshop images.']]);
+            }
+            $allowedAspects = ['auto', 'portrait', 'landscape', 'square'];
+            foreach ($images as $idx => $img) {
+                if (!is_array($img) || !SafeLink::isValidCustomUrl($img['url'] ?? null)) {
+                    throw ValidationException::withMessages(["config.images.{$idx}.url" => ['Valid image URL is required.']]);
+                }
+                if (isset($img['caption']) && mb_strlen((string) $img['caption']) > 140) {
+                    throw ValidationException::withMessages(["config.images.{$idx}.caption" => ['Caption must be 140 characters or fewer.']]);
+                }
+                $aspect = (string) ($img['aspect'] ?? 'auto');
+                if ($aspect !== '' && !in_array($aspect, $allowedAspects, true)) {
+                    throw ValidationException::withMessages(["config.images.{$idx}.aspect" => ['Unsupported aspect preset.']]);
+                }
+            }
+        }
+
         return $validated;
     }
 

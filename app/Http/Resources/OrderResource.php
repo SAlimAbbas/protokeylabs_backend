@@ -2,6 +2,7 @@
 
 namespace App\Http\Resources;
 
+use App\Services\CloudinaryService;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -54,19 +55,22 @@ class OrderResource extends JsonResource
             'delivered_at' => $this->delivered_at?->toIso8601String(),
             'cancelled_at' => $this->cancelled_at?->toIso8601String(),
             'created_at' => $this->created_at?->toIso8601String(),
-            'items' => $this->whenLoaded('items', fn () => $this->items->map(fn ($item) => [
-                'id' => $item->id,
-                'product_id' => $item->product_id,
-                'variation_id' => $item->variation_id,
-                'product_name' => $item->product_name,
-                'scale' => $item->scale,
-                'product_sku' => $item->product_sku,
-                'product_image' => $item->product_image,
-                'product_series' => $item->product_series,
-                'price' => (float) $item->price,
-                'qty' => (int) $item->qty,
-                'subtotal' => (float) $item->subtotal,
-            ])),
+            'items' => $this->whenLoaded('items', function () use ($request) {
+                $cld = $request->is('api/admin/*') ? null : app(CloudinaryService::class);
+                return $this->items->map(fn ($item) => [
+                    'id' => $item->id,
+                    'product_id' => $item->product_id,
+                    'variation_id' => $item->variation_id,
+                    'product_name' => $item->product_name,
+                    'scale' => $item->scale,
+                    'product_sku' => $item->product_sku,
+                    'product_image' => $cld ? $cld->applyWatermarkToUrl($item->product_image) : $item->product_image,
+                    'product_series' => $item->product_series,
+                    'price' => (float) $item->price,
+                    'qty' => (int) $item->qty,
+                    'subtotal' => (float) $item->subtotal,
+                ]);
+            }),
             'status_histories' => $this->whenLoaded('statusHistories', fn () => $this->statusHistories->map(fn ($h) => [
                 'id' => $h->id,
                 'from_status' => $h->from_status,

@@ -529,12 +529,104 @@ class AdminApiController extends Controller
         ]);
 
         try {
+            $folder = $request->input('folder', 'protokeylabs/products');
+            $options = $folder === 'protokeylabs/videos'
+                ? ['max_duration' => CloudinaryService::MAX_SHORT_VIDEO_SECONDS]
+                : [];
             $result = $this->cloudinaryService->uploadMedia(
                 $request->file('file'),
-                $request->input('folder', 'protokeylabs/products')
+                $folder,
+                $options
             );
 
             return response()->json($result);
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+        } catch (\RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 503);
+        }
+    }
+
+    public function uploadWatermarkLogo(Request $request): JsonResponse
+    {
+        $request->validate([
+            'file' => ['required', 'file', 'mimes:png,webp,jpg,jpeg', 'max:4096'],
+        ]);
+
+        try {
+            $result = $this->cloudinaryService->uploadWatermarkLogo($request->file('file'));
+            $publicId = (string) ($result['public_id'] ?? '');
+            $url = (string) ($result['url'] ?? '');
+
+            $this->settingService->set('watermark_logo_public_id', $publicId, 'media', false);
+            $this->settingService->set('watermark_logo_url', $url, 'media', false);
+            $this->settingService->set('watermark_enabled', '1', 'media', false);
+            CatalogCache::bump();
+
+            /** @var AdminUser $admin */
+            $admin = $request->attributes->get('admin_user');
+            $this->auditService->log(
+                action: 'media.watermark_logo_uploaded',
+                actorType: 'admin',
+                actorId: $admin->id,
+                actorEmail: $admin->email,
+                metadata: ['public_id' => $publicId],
+                request: $request
+            );
+
+            return response()->json([
+                ...$result,
+                'watermark_enabled' => true,
+            ]);
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+        } catch (\RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 503);
+        }
+    }
+
+    public function uploadShortVideo(Request $request): JsonResponse
+    {
+        $request->validate([
+            'file' => ['required', 'file', 'mimes:mp4,webm,mov', 'max:51200'],
+        ]);
+
+        try {
+            $result = $this->cloudinaryService->uploadMedia(
+                $request->file('file'),
+                'protokeylabs/videos',
+                [
+                    'video_only' => true,
+                    'max_duration' => CloudinaryService::MAX_SHORT_VIDEO_SECONDS,
+                ]
+            );
+
+            $url = (string) ($result['url'] ?? '');
+            $poster = (string) ($result['thumbnail_url'] ?? '');
+
+            $this->settingService->set('home_short_video_url', $url, 'media', false);
+            $this->settingService->set('home_short_video_poster', $poster, 'media', false);
+            $this->settingService->set('home_short_video_enabled', '1', 'media', false);
+            CatalogCache::bump();
+
+            /** @var AdminUser $admin */
+            $admin = $request->attributes->get('admin_user');
+            $this->auditService->log(
+                action: 'media.short_video_uploaded',
+                actorType: 'admin',
+                actorId: $admin->id,
+                actorEmail: $admin->email,
+                metadata: [
+                    'public_id' => $result['public_id'] ?? null,
+                    'duration' => $result['duration'] ?? null,
+                ],
+                request: $request
+            );
+
+            return response()->json([
+                ...$result,
+                'home_short_video_enabled' => true,
+            ]);
         } catch (\InvalidArgumentException $e) {
             return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
         } catch (\RuntimeException $e) {
@@ -1169,6 +1261,19 @@ class AdminApiController extends Controller
                 'materials_and_finish',
                 '<ul><li>Sculpted at 8K UV Resin precision to eliminate visible layer stepping.</li><li>Hand-airbrushed with high-pigment acrylic lacquers and UV-resistant top coat.</li><li>Base features embedded magnetic keyways for effortless assembly without glue.</li></ul>'
             ),
+            'watermark_enabled' => filter_var($this->settingService->get('watermark_enabled', false), FILTER_VALIDATE_BOOLEAN),
+            'watermark_logo_public_id' => $this->settingService->get('watermark_logo_public_id', ''),
+            'watermark_logo_url' => $this->settingService->get('watermark_logo_url', ''),
+            'watermark_opacity' => (int) $this->settingService->get('watermark_opacity', 70),
+            'watermark_position' => (string) $this->settingService->get('watermark_position', 'south_east'),
+            'watermark_scale_pct' => (int) $this->settingService->get('watermark_scale_pct', 18),
+            'home_short_video_enabled' => filter_var($this->settingService->get('home_short_video_enabled', false), FILTER_VALIDATE_BOOLEAN),
+            'home_short_video_url' => $this->settingService->get('home_short_video_url', ''),
+            'home_short_video_poster' => $this->settingService->get('home_short_video_poster', ''),
+            'home_short_video_title' => $this->settingService->get('home_short_video_title', 'Inside ProtoKeyLabs'),
+            'home_short_video_cta_label' => $this->settingService->get('home_short_video_cta_label', ''),
+            'home_short_video_cta_href' => $this->settingService->get('home_short_video_cta_href', '/shop'),
+            'home_short_video_delay_ms' => (int) $this->settingService->get('home_short_video_delay_ms', 5500),
             'integrations' => [
                 'razorpay_configured' => $this->razorpayService->isConfigured(),
                 'razorpay_online_enabled' => $this->razorpayService->isOnlineEnabled(),
@@ -1190,6 +1295,9 @@ class AdminApiController extends Controller
         foreach ($validated as $key => $val) {
             if ($key === 'materials_and_finish') {
                 $val = HtmlSanitizer::sanitize($val) ?? '';
+            }
+            if (is_bool($val)) {
+                $val = $val ? '1' : '0';
             }
             $this->settingService->set($key, is_string($val) ? trim($val) : $val, 'general', false);
         }

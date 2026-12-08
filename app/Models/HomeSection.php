@@ -20,6 +20,7 @@ class HomeSection extends Model
         'faq',
         'usp_strip',
         'commission_cta',
+        'workshop_gallery',
     ];
 
     protected $fillable = [
