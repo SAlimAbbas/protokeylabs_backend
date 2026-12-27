@@ -110,7 +110,45 @@ class AdminCatalogInrVersionWeeksAndSoftDeleteTest extends TestCase
         $this->assertSame('With Mask', $vars[1]['version']);
         $this->assertSame([$img2], $vars[1]['image_urls']);
 
-        // Lowering base price_inr below 15000 must fail with 422
+        // Switching default to a lower-priced existing variation (15000 vs 17000) and adding a new higher-priced variation must pass
+        // Legacy rounding tolerance (e.g. 8375 vs 8375.20 on first INR conversion) must also pass cleanly
+        $this->putJson("/api/admin/products/{$productId}", [
+            'name' => 'Ichigo Kurosaki Statue',
+            'sku' => 'PKL-BL-001',
+            'price_inr' => 15000,
+            'short_description' => 'Hand-painted 1/6 resin statue.',
+            'description' => '<p>Detailed Hollow Mask release.</p>',
+            'stock_qty' => 8,
+            'estimated_weeks_min' => 4,
+            'estimated_weeks_max' => 8,
+            'variations' => [
+                [
+                    'id' => $vars[0]['id'],
+                    'scale' => '1/6',
+                    'version' => 'Without Mask',
+                    'price_inr' => 15000,
+                    'stock_qty' => 4,
+                    'is_default' => true,
+                ],
+                [
+                    'id' => $vars[1]['id'],
+                    'scale' => '1/6',
+                    'version' => 'With Mask',
+                    'price_inr' => 17000,
+                    'stock_qty' => 2,
+                    'is_default' => false,
+                ],
+                [
+                    'scale' => '1/4',
+                    'version' => 'Double Character',
+                    'price_inr' => 28000,
+                    'stock_qty' => 2,
+                    'is_default' => false,
+                ],
+            ],
+        ])->assertOk();
+
+        // Lowering base price_inr below minimum variation price (15000) must fail with 422
         $this->putJson("/api/admin/products/{$productId}", [
             'name' => 'Ichigo Kurosaki Statue',
             'sku' => 'PKL-BL-001',
@@ -153,6 +191,40 @@ class AdminCatalogInrVersionWeeksAndSoftDeleteTest extends TestCase
                 ],
             ],
         ])->assertStatus(422);
+
+        // Legacy product with null price_inr being saved in rounded INR (within 1 INR tolerance) must succeed
+        $legacy = Product::create([
+            'name' => 'Legacy USD Statue',
+            'price' => 89.99,
+            'price_inr' => null,
+            'short_description' => 'Legacy item',
+            'description' => '<p>Legacy item</p>',
+            'stock_qty' => 3,
+            'is_active' => true,
+        ]);
+        $legacyVar = $legacy->variations()->create([
+            'scale' => '1/8',
+            'price' => 89.99,
+            'price_inr' => null,
+            'stock_qty' => 3,
+            'is_default' => true,
+        ]);
+        $this->putJson("/api/admin/products/{$legacy->id}", [
+            'name' => 'Legacy USD Statue',
+            'price_inr' => floor(89.99 * 85),
+            'short_description' => 'Legacy item',
+            'description' => '<p>Legacy item</p>',
+            'stock_qty' => 3,
+            'variations' => [
+                [
+                    'id' => $legacyVar->id,
+                    'scale' => '1/8',
+                    'price_inr' => floor(89.99 * 85),
+                    'stock_qty' => 3,
+                    'is_default' => true,
+                ],
+            ],
+        ])->assertOk();
 
         // Increasing price_inr to 18000 succeeds and recalculates USD
         $upRes = $this->putJson("/api/admin/products/{$productId}", [

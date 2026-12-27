@@ -708,7 +708,8 @@ class AdminApiController extends Controller
         array $input,
         float $inrRate,
         ?float $existingFloorInr = null,
-        string $errorKey = 'price_inr'
+        string $errorKey = 'price_inr',
+        float $tolerance = 0.01
     ): array {
         $hasInr = array_key_exists('price_inr', $input) && $input['price_inr'] !== null && $input['price_inr'] !== '';
         if ($hasInr) {
@@ -719,7 +720,7 @@ class AdminApiController extends Controller
             $priceInr = round($priceUsd * $inrRate, 2);
         }
 
-        if ($existingFloorInr !== null && $existingFloorInr > 0 && $priceInr + 0.01 < $existingFloorInr) {
+        if ($existingFloorInr !== null && $existingFloorInr > 0 && $priceInr + $tolerance < $existingFloorInr) {
             throw ValidationException::withMessages([
                 $errorKey => [
                     'Price cannot be decreased below ₹' . number_format($existingFloorInr, 2) . ' INR (prices can stay the same or increase).',
@@ -883,11 +884,43 @@ class AdminApiController extends Controller
         }
 
         $inrRate = $this->resolveAdminInrRate();
-        $existingProductFloor = $product->price_inr !== null
-            ? (float) $product->price_inr
-            : round(((float) $product->price) * $inrRate, 2);
+        $hasVariationsInput = !empty($validated['variations']);
 
-        $basePrices = $this->normalizePricingFields($validated, $inrRate, $existingProductFloor, 'price_inr');
+        if (!$hasVariationsInput) {
+            $existingProductFloor = $product->price_inr !== null
+                ? (float) $product->price_inr
+                : round(((float) $product->price) * $inrRate, 2);
+            $baseTolerance = $product->price_inr !== null ? 0.01 : 1.00;
+            $basePrices = $this->normalizePricingFields($validated, $inrRate, $existingProductFloor, 'price_inr', $baseTolerance);
+        } else {
+            $basePrices = $this->normalizePricingFields($validated, $inrRate);
+            $minVariationInr = null;
+            foreach ($validated['variations'] as $idx => $v) {
+                $existingVar = !empty($v['id'])
+                    ? $product->variations()->where('id', (int) $v['id'])->first()
+                    : null;
+                $varFloor = null;
+                $varTolerance = 0.01;
+                if ($existingVar) {
+                    $varFloor = $existingVar->price_inr !== null
+                        ? (float) $existingVar->price_inr
+                        : round(((float) $existingVar->price) * $inrRate, 2);
+                    $varTolerance = $existingVar->price_inr !== null ? 0.01 : 1.00;
+                }
+                $checkedVar = $this->normalizePricingFields($v, $inrRate, $varFloor, "variations.{$idx}.price_inr", $varTolerance);
+                $minVariationInr = $minVariationInr === null
+                    ? $checkedVar['price_inr']
+                    : min($minVariationInr, $checkedVar['price_inr']);
+            }
+            if ($minVariationInr !== null && $basePrices['price_inr'] + 0.01 < $minVariationInr) {
+                throw ValidationException::withMessages([
+                    'price_inr' => [
+                        'Base price cannot be lower than ₹' . number_format($minVariationInr, 2) . ' INR.',
+                    ],
+                ]);
+            }
+        }
+
         $weeksMin = (int) ($validated['estimated_weeks_min'] ?? $product->estimated_weeks_min ?? 4);
         $weeksMax = max($weeksMin, (int) ($validated['estimated_weeks_max'] ?? $product->estimated_weeks_max ?? 8));
 
@@ -896,22 +929,6 @@ class AdminApiController extends Controller
             'estimated_weeks_min' => $weeksMin,
             'estimated_weeks_max' => $weeksMax,
         ]);
-
-        // Pre-validate every variation's INR floor before mutating inside transaction
-        if (array_key_exists('variations', $validated)) {
-            foreach ($validated['variations'] ?? [] as $idx => $v) {
-                $existingVar = !empty($v['id'])
-                    ? $product->variations()->where('id', (int) $v['id'])->first()
-                    : null;
-                $varFloor = null;
-                if ($existingVar) {
-                    $varFloor = $existingVar->price_inr !== null
-                        ? (float) $existingVar->price_inr
-                        : round(((float) $existingVar->price) * $inrRate, 2);
-                }
-                $this->normalizePricingFields($v, $inrRate, $varFloor, "variations.{$idx}.price_inr");
-            }
-        }
 
         DB::transaction(function () use ($product, $validated, $productData, $inrRate) {
             $product->update($productData);
