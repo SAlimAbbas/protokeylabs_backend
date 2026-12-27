@@ -211,7 +211,8 @@ Route::middleware('cache.headers.mode:private')->prefix('admin')->group(function
 
         Route::get('/series', [AdminApiController::class, 'getSeries']);
         Route::post('/series', [AdminApiController::class, 'storeSeries']);
-        Route::delete('/series/{id}', [AdminApiController::class, 'deleteSeries']);
+        Route::put('/series/{id}', [AdminApiController::class, 'updateSeries'])->whereNumber('id');
+        Route::delete('/series/{id}', [AdminApiController::class, 'deleteSeries'])->whereNumber('id');
 
         Route::get('/categories', [AdminApiController::class, 'getCategories']);
         Route::post('/categories', [AdminApiController::class, 'storeCategory']);

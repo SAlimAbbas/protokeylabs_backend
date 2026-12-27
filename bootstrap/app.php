@@ -39,7 +39,7 @@ return Application::configure(basePath: dirname(__DIR__))
             };
 
             $addHost((string) config('app.url'));
-            foreach (explode(',', (string) env('TRUSTED_HOSTS', '')) as $h) {
+            foreach (explode(',', (string) config('app.trusted_hosts', '')) as $h) {
                 $addHost($h);
             }
             if (!app()->environment('production')) {

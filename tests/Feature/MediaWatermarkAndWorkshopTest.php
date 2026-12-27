@@ -52,7 +52,7 @@ class MediaWatermarkAndWorkshopTest extends TestCase
         $settings->set('watermark_scale_pct', 20, 'media', false);
 
         $segment = $cloudinary->buildWatermarkUrlSegment();
-        $this->assertSame('l_protokeylabs:watermark:pkl-logo/c_scale,w_0.20/o_65/fl_layer_apply,fl_relative,g_south_east,x_20,y_20', $segment);
+        $this->assertSame('l_protokeylabs:watermark:pkl-logo/c_scale,w_0.20,fl_relative/o_65/fl_layer_apply,fl_no_overflow,g_south_east,x_20,y_20', $segment);
 
         $stampedImg = $cloudinary->applyWatermarkToUrl($rawImg);
         $stampedVid = $cloudinary->applyWatermarkToUrl($rawVideo);
@@ -71,9 +71,18 @@ class MediaWatermarkAndWorkshopTest extends TestCase
         $this->assertSame($logoUrl, $cloudinary->applyWatermarkToUrl($logoUrl));
         $this->assertSame('https://example.com/local.jpg', $cloudinary->applyWatermarkToUrl('https://example.com/local.jpg'));
 
+        // Tiled placement repeats watermark across the full image and video
+        $settings->set('watermark_position', 'tiled', 'media', false);
+        $tiledSegment = $cloudinary->buildWatermarkUrlSegment();
+        $this->assertSame('l_protokeylabs:watermark:pkl-logo/c_scale,w_0.20,fl_relative/o_65/fl_layer_apply,fl_tiled', $tiledSegment);
+        $this->assertSame(
+            "https://res.cloudinary.com/demo/image/upload/{$tiledSegment}/v1765/protokeylabs/banners/hero.png",
+            $cloudinary->applyWatermarkToUrl('https://res.cloudinary.com/demo/image/upload/v1765/protokeylabs/banners/hero.png')
+        );
+
         // Center placement omits x/y offsets and invalid position falls back safely to south_east
         $settings->set('watermark_position', 'center', 'media', false);
-        $this->assertStringEndsWith('fl_layer_apply,fl_relative,g_center', (string) $cloudinary->buildWatermarkUrlSegment());
+        $this->assertStringEndsWith('fl_layer_apply,fl_no_overflow,g_center', (string) $cloudinary->buildWatermarkUrlSegment());
 
         $settings->set('watermark_position', 'invalid_pos', 'media', false);
         $this->assertStringContainsString('g_south_east', (string) $cloudinary->buildWatermarkUrlSegment());

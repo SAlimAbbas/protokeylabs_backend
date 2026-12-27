@@ -666,4 +666,43 @@ class Phase6HomeTest extends TestCase
         $this->assertStringContainsString('Custom metallic bronze patina', $customMat);
         $this->assertStringNotContainsString('<iframe', $customMat);
     }
+
+    public function test_admin_can_create_and_update_series(): void
+    {
+        $admin = $this->makeAdmin();
+        Sanctum::actingAs($admin, ['admin'], 'sanctum');
+
+        $createRes = $this->postJson('/api/admin/series', [
+            'name' => 'Chainsaw Man',
+            'accent_color' => '#E5605A',
+            'cover_image' => 'https://res.cloudinary.com/demo/image/upload/v1/series/csm.jpg',
+            'description' => '<p>Pochita sculpts</p><script>evil()</script>',
+            'is_active' => true,
+            'sort_order' => 3,
+        ])->assertCreated();
+
+        $seriesId = $createRes->json('series.id');
+        $this->assertSame('chainsaw-man', $createRes->json('series.slug'));
+
+        $this->putJson("/api/admin/series/{$seriesId}", [
+            'name' => 'Chainsaw Man Deluxe',
+            'slug' => 'chainsaw-man-deluxe',
+            'accent_color' => '#E8A03A',
+            'cover_image' => 'https://res.cloudinary.com/demo/image/upload/v1/series/csm-v2.jpg',
+            'description' => '<p>Updated line</p>',
+            'is_active' => false,
+            'sort_order' => 1,
+        ])
+            ->assertOk()
+            ->assertJsonPath('series.name', 'Chainsaw Man Deluxe')
+            ->assertJsonPath('series.slug', 'chainsaw-man-deluxe')
+            ->assertJsonPath('series.accent_color', '#E8A03A')
+            ->assertJsonPath('series.is_active', false);
+
+        $this->putJson("/api/admin/series/{$seriesId}", [
+            'name' => 'Bad Cover',
+            'accent_color' => '#E8A03A',
+            'cover_image' => 'javascript:alert(1)',
+        ])->assertUnprocessable();
+    }
 }

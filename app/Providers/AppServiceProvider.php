@@ -40,8 +40,7 @@ class AppServiceProvider extends ServiceProvider
     {
         self::enforceTestingEnvironmentGuard(
             envName: $this->app->environment(),
-            isCi: filter_var(env('CI', false), FILTER_VALIDATE_BOOLEAN)
-                || filter_var(env('GITHUB_ACTIONS', false), FILTER_VALIDATE_BOOLEAN),
+            isCi: filter_var(config('app.ci', false), FILTER_VALIDATE_BOOLEAN),
             sapi: PHP_SAPI,
             isCliTestRunner: PHP_SAPI === 'cli' && (
                 defined('PHPUNIT_COMPOSER_INSTALL')

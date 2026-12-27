@@ -44,7 +44,7 @@ class AdminSettingsRequest extends FormRequest
             'watermark_logo_url' => ['sometimes', 'nullable', 'string', 'max:500', $safeUrlRule],
             'watermark_opacity' => ['sometimes', 'integer', 'min:10', 'max:100'],
             'watermark_position' => ['sometimes', 'string', Rule::in(CloudinaryService::WATERMARK_POSITIONS)],
-            'watermark_scale_pct' => ['sometimes', 'integer', 'min:8', 'max:45'],
+            'watermark_scale_pct' => ['sometimes', 'integer', 'min:8', 'max:100'],
             'home_short_video_enabled' => ['sometimes', 'boolean'],
             'home_short_video_url' => ['sometimes', 'nullable', 'string', 'max:500', $safeUrlRule],
             'home_short_video_poster' => ['sometimes', 'nullable', 'string', 'max:500', $safeUrlRule],

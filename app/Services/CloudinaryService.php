@@ -21,6 +21,7 @@ class CloudinaryService
     ];
 
     public const WATERMARK_POSITIONS = [
+        'tiled',
         'south_east',
         'south_west',
         'north_east',
@@ -122,7 +123,7 @@ class CloudinaryService
         }
 
         $opacity = max(10, min(100, (int) $settings->get('watermark_opacity', 70)));
-        $scalePct = max(8, min(45, (int) $settings->get('watermark_scale_pct', 18)));
+        $scalePct = max(8, min(100, (int) $settings->get('watermark_scale_pct', 18)));
         $position = (string) $settings->get('watermark_position', 'south_east');
         if (!in_array($position, self::WATERMARK_POSITIONS, true)) {
             $position = 'south_east';
@@ -132,13 +133,17 @@ class CloudinaryService
         $overlayId = str_replace('/', ':', $logoPublicId);
         $scaleRatio = number_format(round($scalePct / 100, 2), 2, '.', '');
 
-        $applyParts = ['fl_layer_apply', 'fl_relative', "g_{$position}"];
+        if ($position === 'tiled') {
+            return "l_{$overlayId}/c_scale,w_{$scaleRatio},fl_relative/o_{$opacity}/fl_layer_apply,fl_tiled";
+        }
+
+        $applyParts = ['fl_layer_apply', 'fl_no_overflow', "g_{$position}"];
         if ($position !== 'center') {
             $applyParts[] = 'x_20';
             $applyParts[] = 'y_20';
         }
 
-        return "l_{$overlayId}/c_scale,w_{$scaleRatio}/o_{$opacity}/" . implode(',', $applyParts);
+        return "l_{$overlayId}/c_scale,w_{$scaleRatio},fl_relative/o_{$opacity}/" . implode(',', $applyParts);
     }
 
     public function applyWatermarkToUrl(?string $url): ?string

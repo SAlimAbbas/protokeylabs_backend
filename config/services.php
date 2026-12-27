@@ -50,6 +50,7 @@ return [
 
     'turnstile' => [
         'secret' => env('TURNSTILE_SECRET_KEY'),
+        'hostnames' => env('TURNSTILE_HOSTNAMES', ''),
     ],
 
     'captcha' => [

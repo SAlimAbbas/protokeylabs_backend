@@ -24,6 +24,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\URL;
 use Laravel\Sanctum\Sanctum;
 use Symfony\Component\HttpFoundation\Request as SymfonyRequest;
@@ -73,6 +74,44 @@ class LaunchSecurityHardeningTest extends TestCase
         } finally {
             URL::forceRootUrl($originalRoot);
             URL::forceScheme(null);
+        }
+    }
+
+    public function test_section1_1_trusted_hosts_and_ci_read_config_for_cached_config(): void
+    {
+        $originalUrl = config('app.url');
+        $originalTrusted = config('app.trusted_hosts');
+        $prevEnv = getenv('TRUSTED_HOSTS');
+
+        try {
+            // Simulate cached config: raw env() returns null while config() holds cached values
+            putenv('TRUSTED_HOSTS');
+            unset($_ENV['TRUSTED_HOSTS'], $_SERVER['TRUSTED_HOSTS']);
+
+            config()->set('app.url', 'https://api.example.test');
+            config()->set('app.trusted_hosts', 'api.example.test,health.internal.test');
+            SymfonyRequest::setTrustedHosts([]);
+
+            $this->getJson('http://api.example.test/api/categories')->assertOk();
+            $this->getJson('http://health.internal.test/api/categories')->assertOk();
+            $this->getJson('http://evil.example.test/api/categories')->assertStatus(400);
+
+            // Ensure runtime files read config() instead of raw env() so config:cache never drops them
+            $this->assertStringNotContainsString('env(', file_get_contents(app_path('Http/Middleware/EnforceTrustedHosts.php')) ?: '');
+            $this->assertStringNotContainsString('env(', file_get_contents(base_path('bootstrap/app.php')) ?: '');
+            $this->assertStringNotContainsString('env(', file_get_contents(app_path('Providers/AppServiceProvider.php')) ?: '');
+
+            $envExample = file_get_contents(base_path('.env.example')) ?: '';
+            $this->assertStringContainsString('TRUSTED_HOSTS=', $envExample);
+        } finally {
+            if ($prevEnv !== false) {
+                putenv("TRUSTED_HOSTS={$prevEnv}");
+                $_ENV['TRUSTED_HOSTS'] = $prevEnv;
+                $_SERVER['TRUSTED_HOSTS'] = $prevEnv;
+            }
+            config()->set('app.url', $originalUrl);
+            config()->set('app.trusted_hosts', $originalTrusted);
+            SymfonyRequest::setTrustedHosts([]);
         }
     }
 
@@ -232,6 +271,40 @@ class LaunchSecurityHardeningTest extends TestCase
         }
     }
 
+    public function test_section1_4_turnstile_hostname_and_idempotency_verified(): void
+    {
+        // Verify siteverify hostname matching and idempotency_key when TURNSTILE_HOSTNAMES is configured
+        config()->set('services.turnstile.secret', 'turnstile-secret-test');
+        config()->set('services.turnstile.hostnames', 'protokeylab.com,www.protokeylab.com');
+        config()->set('services.captcha.required', false);
+
+        Http::fake([
+            'https://challenges.cloudflare.com/turnstile/v0/siteverify' => Http::sequence()
+                ->push(['success' => true, 'hostname' => 'evil-site.example'], 200)
+                ->push(['success' => true, 'hostname' => 'protokeylab.com'], 200),
+        ]);
+
+        $this->postJson('/api/contact', [
+            'name' => 'Wrong Host',
+            'email' => 'wrong@example.com',
+            'subject' => 'Hostname check',
+            'message' => 'Should reject mismatched Turnstile hostname cleanly.',
+            'turnstile_token' => 'tok-wrong-host',
+        ])->assertStatus(422);
+
+        $this->postJson('/api/contact', [
+            'name' => 'Valid Host',
+            'email' => 'valid@example.com',
+            'subject' => 'Hostname check',
+            'message' => 'Should accept allowlisted Turnstile hostname cleanly.',
+            'turnstile_token' => 'tok-valid-host',
+        ])->assertOk();
+
+        Http::assertSent(fn ($req) => $req->url() === 'https://challenges.cloudflare.com/turnstile/v0/siteverify'
+            && !empty($req['idempotency_key'])
+            && $req['secret'] === 'turnstile-secret-test');
+    }
+
     public function test_section2_admin_mfa_requirement_csp_headers_and_google_oauth_production_redirect(): void
     {
         // 1. Admin MFA requirement blocks operational endpoints until MFA is enrolled
@@ -280,10 +353,16 @@ class LaunchSecurityHardeningTest extends TestCase
         $this->assertFileExists($frontendVercelPath);
         $headersTxt = file_get_contents($frontendHeadersPath) ?: '';
         $vercelTxt = file_get_contents($frontendVercelPath) ?: '';
+        foreach ([$headersTxt, $vercelTxt] as $cspSource) {
+            $this->assertStringContainsString("frame-ancestors 'none'", $cspSource);
+            $this->assertStringContainsString("object-src 'none'", $cspSource);
+            $this->assertMatchesRegularExpression('/img-src[^;]*https:\/\/api\.example\.com/', $cspSource);
+            $this->assertMatchesRegularExpression('/media-src[^;]*https:\/\/api\.example\.com/', $cspSource);
+            $this->assertMatchesRegularExpression('/connect-src[^;]*https:\/\/api\.example\.com/', $cspSource);
+            $this->assertDoesNotMatchRegularExpression('/connect-src\s+[^;]*\bhttps:(?!\/\/)/', $cspSource);
+        }
         $this->assertStringContainsString('Content-Security-Policy:', $headersTxt);
-        $this->assertStringContainsString("frame-ancestors 'none'", $headersTxt);
         $this->assertStringContainsString('Content-Security-Policy', $vercelTxt);
-        $this->assertStringContainsString("object-src 'none'", $vercelTxt);
 
         // 3. Relative GOOGLE_REDIRECT_URI in production ignores forged headers / uses APP_URL
         $originalEnv = $this->app['env'];

@@ -5,6 +5,7 @@ namespace App\Http\Middleware;
 use Closure;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
 use Symfony\Component\HttpFoundation\Response;
 
 /**
@@ -48,9 +49,20 @@ class VerifyTurnstileMiddleware
                     'secret' => $secret,
                     'response' => $token,
                     'remoteip' => $request->ip(),
+                    'idempotency_key' => (string) Str::uuid(),
                 ]);
 
             $verified = $response->ok() && (bool) $response->json('success', false);
+            if ($verified) {
+                $allowedHostnames = array_values(array_filter(array_map(
+                    static fn (string $h): string => strtolower(trim($h)),
+                    explode(',', (string) config('services.turnstile.hostnames', ''))
+                )));
+                if ($allowedHostnames !== []) {
+                    $verifiedHostname = strtolower(trim((string) $response->json('hostname', '')));
+                    $verified = $verifiedHostname !== '' && in_array($verifiedHostname, $allowedHostnames, true);
+                }
+            }
         } catch (\Throwable) {
             $verified = false;
         }

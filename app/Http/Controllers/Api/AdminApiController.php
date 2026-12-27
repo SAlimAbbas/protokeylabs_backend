@@ -32,6 +32,7 @@ use App\Services\SettingService;
 use App\Services\TotpService;
 use App\Support\CatalogCache;
 use App\Support\HtmlSanitizer;
+use App\Support\SafeLink;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -39,6 +40,9 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 
 class AdminApiController extends Controller
 {
@@ -1134,31 +1138,101 @@ class AdminApiController extends Controller
 
     public function getSeries(): JsonResponse
     {
-        $series = Series::withCount('products')->orderBy('sort_order')->get();
+        $series = Series::withCount('products')->orderBy('sort_order')->orderBy('id')->get();
 
         return response()->json(['success' => true, 'series' => $series]);
     }
 
     public function storeSeries(Request $request): JsonResponse
     {
+        $validated = $this->validateSeriesPayload($request);
+        $series = Series::create($validated)->loadCount('products');
+        CatalogCache::bump();
+
+        return response()->json([
+            'success' => true,
+            'series' => $series,
+            'message' => 'Series created.',
+        ], 201);
+    }
+
+    public function updateSeries(Request $request, int $id): JsonResponse
+    {
+        $series = Series::findOrFail($id);
+        $validated = $this->validateSeriesPayload($request, $series->id);
+        $series->update($validated);
+        CatalogCache::bump();
+
+        /** @var AdminUser|null $admin */
+        $admin = $request->attributes->get('admin_user');
+        if ($admin) {
+            $this->auditService->log(
+                action: 'series.updated',
+                actorType: 'admin',
+                actorId: $admin->id,
+                actorEmail: $admin->email,
+                targetType: 'series',
+                targetId: $series->id,
+                metadata: ['name' => $series->name],
+                request: $request
+            );
+        }
+
+        return response()->json([
+            'success' => true,
+            'series' => $series->fresh()->loadCount('products'),
+            'message' => 'Series updated.',
+        ]);
+    }
+
+    protected function validateSeriesPayload(Request $request, ?int $ignoreId = null): array
+    {
+        $reqRule = $ignoreId ? 'sometimes' : 'required';
+
         $validated = $request->validate([
-            'name' => ['required', 'string', 'max:255'],
-            'accent_color' => ['required', 'string', 'max:32'],
+            'name' => [$reqRule, 'string', 'max:255'],
+            'slug' => [
+                'nullable',
+                'string',
+                'max:255',
+                'regex:/^[a-z0-9-]+$/',
+                Rule::unique('series', 'slug')->ignore($ignoreId),
+            ],
+            'accent_color' => [$reqRule, 'string', 'max:32'],
+            'cover_image' => ['nullable', 'string', 'max:500'],
             'description' => ['nullable', 'string', 'max:10000'],
             'is_active' => ['boolean'],
+            'sort_order' => ['integer'],
         ]);
+
+        if (!empty($validated['cover_image']) && !SafeLink::isValidCustomUrl($validated['cover_image'])) {
+            throw ValidationException::withMessages([
+                'cover_image' => ['Cover image must be a valid https:// URL or single-slash path.'],
+            ]);
+        }
+
         if (array_key_exists('description', $validated)) {
             $validated['description'] = HtmlSanitizer::sanitize($validated['description']);
         }
 
-        $series = Series::create($validated);
+        if ($ignoreId === null && empty($validated['slug']) && !empty($validated['name'])) {
+            $base = Str::slug($validated['name']) ?: 'series';
+            $candidate = $base;
+            $suffix = 2;
+            while (Series::where('slug', $candidate)->exists()) {
+                $candidate = "{$base}-{$suffix}";
+                $suffix++;
+            }
+            $validated['slug'] = $candidate;
+        }
 
-        return response()->json(['success' => true, 'series' => $series, 'message' => 'Series created.']);
+        return $validated;
     }
 
     public function deleteSeries(int $id): JsonResponse
     {
         Series::findOrFail($id)->delete();
+        CatalogCache::bump();
 
         return response()->json(['success' => true, 'message' => 'Series deleted.']);
     }
