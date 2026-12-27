@@ -15,6 +15,7 @@ class ProductVariation extends Model
         'scale',
         'scale_label',
         'version',
+        'version_extra_inr',
         'height_cm',
         'price',
         'compare_price',
@@ -28,6 +29,7 @@ class ProductVariation extends Model
     ];
 
     protected $casts = [
+        'version_extra_inr' => 'float',
         'height_cm' => 'float',
         'price' => 'float',
         'compare_price' => 'float',

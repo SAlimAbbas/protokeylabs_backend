@@ -25,6 +25,7 @@ class ProductVariationResource extends JsonResource
             'scale' => $this->scale,
             'scale_label' => $this->scale_label,
             'version' => $this->version,
+            'version_extra_inr' => $this->version_extra_inr !== null ? (float) $this->version_extra_inr : 0.0,
             'height_cm' => $this->height_cm !== null ? (float) $this->height_cm : null,
             'price' => (float) $this->price,
             'compare_price' => $this->compare_price !== null ? (float) $this->compare_price : null,

@@ -88,6 +88,7 @@ class AdminCatalogInrVersionWeeksAndSoftDeleteTest extends TestCase
                 [
                     'scale' => '1/6',
                     'version' => 'With Mask',
+                    'version_extra_inr' => 2000,
                     'height_cm' => 31.5,
                     'price_inr' => 17000,
                     'stock_qty' => 2,
@@ -108,6 +109,7 @@ class AdminCatalogInrVersionWeeksAndSoftDeleteTest extends TestCase
         $this->assertSame('Without Mask', $vars[0]['version']);
         $this->assertSame([$img1], $vars[0]['image_urls']);
         $this->assertSame('With Mask', $vars[1]['version']);
+        $this->assertEquals(2000.0, (float) $vars[1]['version_extra_inr']);
         $this->assertSame([$img2], $vars[1]['image_urls']);
 
         // Switching default to a lower-priced existing variation (15000 vs 17000) and adding a new higher-priced variation must pass

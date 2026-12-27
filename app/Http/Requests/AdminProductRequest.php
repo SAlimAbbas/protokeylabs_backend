@@ -48,6 +48,7 @@ class AdminProductRequest extends FormRequest
             'variations.*.scale' => ['required_with:variations', 'string', 'max:50'],
             'variations.*.scale_label' => ['nullable', 'string', 'max:120'],
             'variations.*.version' => ['nullable', 'string', 'max:120'],
+            'variations.*.version_extra_inr' => ['nullable', 'numeric', 'min:0', 'max:99999999'],
             'variations.*.height_cm' => ['nullable', 'numeric', 'min:0', 'max:500'],
             'variations.*.price' => ['required_without:variations.*.price_inr', 'nullable', 'numeric', 'min:0', 'max:999999'],
             'variations.*.compare_price' => ['nullable', 'numeric', 'min:0', 'max:999999'],
