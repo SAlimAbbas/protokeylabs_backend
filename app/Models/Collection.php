@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\ReleasesUniqueOnSoftDelete;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -10,7 +11,11 @@ use Illuminate\Support\Str;
 
 class Collection extends Model
 {
-    use SoftDeletes;
+    use SoftDeletes, ReleasesUniqueOnSoftDelete;
+
+    protected array $softDeleteUniqueColumns = [
+        'slug' => 140,
+    ];
 
     public const TYPES = ['manual', 'series', 'category', 'tag', 'rule'];
 

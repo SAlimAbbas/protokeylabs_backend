@@ -16,6 +16,7 @@ class OrderItem extends Model
         'variation_id',
         'product_name',
         'scale',
+        'version',
         'product_sku',
         'product_image',
         'product_series',

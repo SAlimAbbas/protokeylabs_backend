@@ -92,6 +92,8 @@ class ShippingService
                     : null,
                 'estimated_days_min' => (int) $zone->estimated_days_min,
                 'estimated_days_max' => (int) $zone->estimated_days_max,
+                'estimated_weeks_min' => (int) ($zone->estimated_weeks_min ?? max(1, (int) ceil(((int) $zone->estimated_days_min) / 7))),
+                'estimated_weeks_max' => (int) ($zone->estimated_weeks_max ?? max(1, (int) ceil(((int) $zone->estimated_days_max) / 7))),
                 'cod_allowed' => (bool) $zone->cod_allowed,
             ];
         }
@@ -115,8 +117,10 @@ class ShippingService
             'standard_rate_usd' => (float) $this->settingService->get('shipping_fee_standard', 9.99),
             'express_rate_usd' => (float) $this->settingService->get('shipping_fee_express', 24.99),
             'free_shipping_threshold_usd' => (float) $this->settingService->get('free_shipping_threshold', 75.0),
-            'estimated_days_min' => 5,
-            'estimated_days_max' => 12,
+            'estimated_days_min' => 28,
+            'estimated_days_max' => 56,
+            'estimated_weeks_min' => 4,
+            'estimated_weeks_max' => 8,
             'cod_allowed' => (bool) $this->settingService->get('cod_enabled', true),
         ];
     }

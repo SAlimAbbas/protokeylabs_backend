@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\ReleasesUniqueOnSoftDelete;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -11,7 +12,11 @@ use Illuminate\Support\Str;
 
 class Category extends Model
 {
-    use HasFactory, SoftDeletes;
+    use HasFactory, SoftDeletes, ReleasesUniqueOnSoftDelete;
+
+    protected array $softDeleteUniqueColumns = [
+        'slug' => 255,
+    ];
 
     protected $fillable = [
         'name',
@@ -35,7 +40,14 @@ class Category extends Model
     {
         static::creating(function (Category $category) {
             if (empty($category->slug)) {
-                $category->slug = Str::slug($category->name);
+                $base = Str::slug($category->name) ?: 'category';
+                $candidate = $base;
+                $suffix = 2;
+                while (static::withTrashed()->where('slug', $candidate)->exists()) {
+                    $candidate = "{$base}-{$suffix}";
+                    $suffix++;
+                }
+                $category->slug = $candidate;
             }
         });
     }

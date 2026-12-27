@@ -24,6 +24,7 @@ use App\Models\Series;
 use App\Models\User;
 use App\Services\AuditService;
 use App\Services\CloudinaryService;
+use App\Services\CurrencyRateService;
 use App\Services\GoogleAuthService;
 use App\Services\NotificationService;
 use App\Services\OrderService;
@@ -54,7 +55,8 @@ class AdminApiController extends Controller
         protected OrderService $orderService,
         protected TotpService $totpService,
         protected AuditService $auditService,
-        protected NotificationService $notificationService
+        protected NotificationService $notificationService,
+        protected CurrencyRateService $currencyRateService
     ) {}
 
     public function login(Request $request): JsonResponse
@@ -513,6 +515,7 @@ class AdminApiController extends Controller
 
         return response()->json([
             'success' => true,
+            'inr_rate' => $this->resolveAdminInrRate(),
             'metrics' => [
                 'totalRevenue' => $totalRevenue,
                 'totalOrders' => $totalOrders,
@@ -678,6 +681,7 @@ class AdminApiController extends Controller
 
         return response()->json([
             'success' => true,
+            'inr_rate' => $this->resolveAdminInrRate(),
             'products' => $products->items(),
             'pagination' => [
                 'current_page' => $products->currentPage(),
@@ -686,6 +690,84 @@ class AdminApiController extends Controller
                 'total' => $products->total(),
             ],
         ]);
+    }
+
+    protected function resolveAdminInrRate(): float
+    {
+        $rate = $this->currencyRateService->getRateForCurrency('INR');
+        return ($rate !== null && $rate > 0) ? $rate : 85.0;
+    }
+
+    /**
+     * Normalize price/compare_price between INR (authoritative studio base) and USD (storefront/checkout base),
+     * enforcing that saved INR prices cannot be decreased on subsequent edits.
+     *
+     * @return array{price: float, price_inr: float, compare_price: ?float, compare_price_inr: ?float}
+     */
+    protected function normalizePricingFields(
+        array $input,
+        float $inrRate,
+        ?float $existingFloorInr = null,
+        string $errorKey = 'price_inr'
+    ): array {
+        $hasInr = array_key_exists('price_inr', $input) && $input['price_inr'] !== null && $input['price_inr'] !== '';
+        if ($hasInr) {
+            $priceInr = round((float) $input['price_inr'], 2);
+            $priceUsd = round($priceInr / $inrRate, 2);
+        } else {
+            $priceUsd = round((float) ($input['price'] ?? 0), 2);
+            $priceInr = round($priceUsd * $inrRate, 2);
+        }
+
+        if ($existingFloorInr !== null && $existingFloorInr > 0 && $priceInr + 0.01 < $existingFloorInr) {
+            throw ValidationException::withMessages([
+                $errorKey => [
+                    'Price cannot be decreased below ₹' . number_format($existingFloorInr, 2) . ' INR (prices can stay the same or increase).',
+                ],
+            ]);
+        }
+
+        $compareInr = null;
+        $compareUsd = null;
+        $hasCompareInr = array_key_exists('compare_price_inr', $input)
+            && $input['compare_price_inr'] !== null
+            && $input['compare_price_inr'] !== '';
+        if ($hasCompareInr) {
+            $compareInr = round((float) $input['compare_price_inr'], 2);
+            $compareUsd = round($compareInr / $inrRate, 2);
+        } elseif (!empty($input['compare_price'])) {
+            $compareUsd = round((float) $input['compare_price'], 2);
+            $compareInr = round($compareUsd * $inrRate, 2);
+        }
+
+        return [
+            'price' => $priceUsd,
+            'price_inr' => $priceInr,
+            'compare_price' => $compareUsd,
+            'compare_price_inr' => $compareInr,
+        ];
+    }
+
+    /**
+     * Filter variation image_urls to valid HTTPS URLs that belong to this product's saved gallery.
+     *
+     * @param array<int, string> $allowedUrls
+     * @return array<int, string>
+     */
+    protected function sanitizeVariationImageUrls(mixed $rawUrls, array $allowedUrls): array
+    {
+        if (!is_array($rawUrls) || empty($allowedUrls)) {
+            return [];
+        }
+        $allowedLookup = array_flip($allowedUrls);
+        $clean = [];
+        foreach ($rawUrls as $url) {
+            $trimmed = is_string($url) ? trim($url) : '';
+            if ($trimmed !== '' && isset($allowedLookup[$trimmed]) && !in_array($trimmed, $clean, true)) {
+                $clean[] = $trimmed;
+            }
+        }
+        return $clean;
     }
 
     public function storeProduct(AdminProductRequest $request): JsonResponse
@@ -697,15 +779,28 @@ class AdminApiController extends Controller
             $validated['materials_and_finish'] = $sanitizedMaterials !== '' ? $sanitizedMaterials : null;
         }
 
-        $product = DB::transaction(function () use ($validated) {
-            $product = Product::create(collect($validated)->except(['images', 'variations'])->toArray());
+        $inrRate = $this->resolveAdminInrRate();
+        $basePrices = $this->normalizePricingFields($validated, $inrRate);
+        $weeksMin = (int) ($validated['estimated_weeks_min'] ?? 4);
+        $weeksMax = max($weeksMin, (int) ($validated['estimated_weeks_max'] ?? 8));
 
+        $productData = collect($validated)->except(['images', 'variations'])->toArray();
+        $productData = array_merge($productData, $basePrices, [
+            'estimated_weeks_min' => $weeksMin,
+            'estimated_weeks_max' => $weeksMax,
+        ]);
+
+        $product = DB::transaction(function () use ($validated, $productData, $inrRate) {
+            $product = Product::create($productData);
+
+            $savedImageUrls = [];
             if (!empty($validated['images'])) {
                 foreach ($validated['images'] as $idx => $img) {
                     $url = $img['url'] ?? '';
                     if (!$url) {
                         continue;
                     }
+                    $savedImageUrls[] = $url;
                     ProductImage::create([
                         'product_id' => $product->id,
                         'url' => $url,
@@ -719,17 +814,25 @@ class AdminApiController extends Controller
 
             if (!empty($validated['variations'])) {
                 foreach ($validated['variations'] as $idx => $v) {
+                    $varPrices = $this->normalizePricingFields($v, $inrRate);
+                    $version = isset($v['version']) && trim((string) $v['version']) !== ''
+                        ? trim((string) $v['version'])
+                        : null;
                     ProductVariation::create([
                         'product_id' => $product->id,
                         'scale' => $v['scale'],
                         'scale_label' => $v['scale_label'] ?? ($v['scale'] . ' Scale'),
+                        'version' => $version,
                         'height_cm' => $v['height_cm'] ?? $product->height_cm,
-                        'price' => $v['price'],
-                        'compare_price' => $v['compare_price'] ?? null,
+                        'price' => $varPrices['price'],
+                        'compare_price' => $varPrices['compare_price'],
+                        'price_inr' => $varPrices['price_inr'],
+                        'compare_price_inr' => $varPrices['compare_price_inr'],
                         'sku' => $v['sku'] ?? ($product->sku . '-' . $v['scale']),
                         'stock_qty' => $v['stock_qty'],
                         'is_default' => !empty($v['is_default']) || $idx === 0,
                         'sort_order' => $idx,
+                        'image_urls' => $this->sanitizeVariationImageUrls($v['image_urls'] ?? [], $savedImageUrls),
                     ]);
                 }
             } else {
@@ -737,19 +840,24 @@ class AdminApiController extends Controller
                     'product_id' => $product->id,
                     'scale' => '1/6',
                     'scale_label' => '1/6 Scale Standard (' . ($product->height_cm ?? 26.0) . ' cm)',
+                    'version' => null,
                     'height_cm' => $product->height_cm ?? 26.0,
                     'price' => $product->price,
                     'compare_price' => $product->compare_price,
+                    'price_inr' => $product->price_inr,
+                    'compare_price_inr' => $product->compare_price_inr,
                     'sku' => $product->sku,
                     'stock_qty' => $product->stock_qty,
                     'is_default' => true,
                     'sort_order' => 0,
+                    'image_urls' => [],
                 ]);
             }
 
             return $product;
         });
 
+        CatalogCache::bump();
         $fresh = $product->load(['series', 'images', 'primaryImage', 'variations']);
         $this->notificationService->checkAndNotifyProductStock($fresh);
         foreach ($fresh->variations as $var) {
@@ -759,6 +867,7 @@ class AdminApiController extends Controller
         return response()->json([
             'success' => true,
             'product' => $fresh,
+            'inr_rate' => $inrRate,
             'message' => 'Product created.',
         ]);
     }
@@ -773,16 +882,49 @@ class AdminApiController extends Controller
             $validated['materials_and_finish'] = $sanitizedMaterials !== '' ? $sanitizedMaterials : null;
         }
 
-        DB::transaction(function () use ($product, $validated) {
-            $product->update(collect($validated)->except(['images', 'variations'])->toArray());
+        $inrRate = $this->resolveAdminInrRate();
+        $existingProductFloor = $product->price_inr !== null
+            ? (float) $product->price_inr
+            : round(((float) $product->price) * $inrRate, 2);
+
+        $basePrices = $this->normalizePricingFields($validated, $inrRate, $existingProductFloor, 'price_inr');
+        $weeksMin = (int) ($validated['estimated_weeks_min'] ?? $product->estimated_weeks_min ?? 4);
+        $weeksMax = max($weeksMin, (int) ($validated['estimated_weeks_max'] ?? $product->estimated_weeks_max ?? 8));
+
+        $productData = collect($validated)->except(['images', 'variations'])->toArray();
+        $productData = array_merge($productData, $basePrices, [
+            'estimated_weeks_min' => $weeksMin,
+            'estimated_weeks_max' => $weeksMax,
+        ]);
+
+        // Pre-validate every variation's INR floor before mutating inside transaction
+        if (array_key_exists('variations', $validated)) {
+            foreach ($validated['variations'] ?? [] as $idx => $v) {
+                $existingVar = !empty($v['id'])
+                    ? $product->variations()->where('id', (int) $v['id'])->first()
+                    : null;
+                $varFloor = null;
+                if ($existingVar) {
+                    $varFloor = $existingVar->price_inr !== null
+                        ? (float) $existingVar->price_inr
+                        : round(((float) $existingVar->price) * $inrRate, 2);
+                }
+                $this->normalizePricingFields($v, $inrRate, $varFloor, "variations.{$idx}.price_inr");
+            }
+        }
+
+        DB::transaction(function () use ($product, $validated, $productData, $inrRate) {
+            $product->update($productData);
 
             if (array_key_exists('images', $validated)) {
                 $product->images()->delete();
+                $savedImageUrls = [];
                 foreach ($validated['images'] ?? [] as $idx => $img) {
                     $url = $img['url'] ?? '';
                     if (!$url) {
                         continue;
                     }
+                    $savedImageUrls[] = $url;
                     ProductImage::create([
                         'product_id' => $product->id,
                         'url' => $url,
@@ -792,6 +934,8 @@ class AdminApiController extends Controller
                         'sort_order' => $idx,
                     ]);
                 }
+            } else {
+                $savedImageUrls = $product->images()->pluck('url')->all();
             }
 
             if (array_key_exists('variations', $validated)) {
@@ -801,16 +945,25 @@ class AdminApiController extends Controller
                         ? $product->variations()->where('id', (int) $v['id'])->first()
                         : null;
 
+                    $varPrices = $this->normalizePricingFields($v, $inrRate);
+                    $version = isset($v['version']) && trim((string) $v['version']) !== ''
+                        ? trim((string) $v['version'])
+                        : null;
+
                     $attrs = [
                         'scale' => $v['scale'],
                         'scale_label' => $v['scale_label'] ?? ($v['scale'] . ' Scale'),
+                        'version' => $version,
                         'height_cm' => $v['height_cm'] ?? $product->height_cm,
-                        'price' => $v['price'],
-                        'compare_price' => $v['compare_price'] ?? null,
+                        'price' => $varPrices['price'],
+                        'compare_price' => $varPrices['compare_price'],
+                        'price_inr' => $varPrices['price_inr'],
+                        'compare_price_inr' => $varPrices['compare_price_inr'],
                         'sku' => $v['sku'] ?? ($product->sku . '-' . $v['scale']),
                         'stock_qty' => $v['stock_qty'],
                         'is_default' => !empty($v['is_default']) || $idx === 0,
                         'sort_order' => $idx,
+                        'image_urls' => $this->sanitizeVariationImageUrls($v['image_urls'] ?? [], $savedImageUrls),
                     ];
 
                     if ($existing) {
@@ -835,6 +988,7 @@ class AdminApiController extends Controller
             }
         });
 
+        CatalogCache::bump();
         $fresh = $product->fresh(['series', 'images', 'primaryImage', 'variations']);
         $this->notificationService->checkAndNotifyProductStock($fresh);
         foreach ($fresh->variations as $var) {
@@ -844,6 +998,7 @@ class AdminApiController extends Controller
         return response()->json([
             'success' => true,
             'product' => $fresh,
+            'inr_rate' => $inrRate,
             'message' => 'Product updated.',
         ]);
     }
@@ -852,6 +1007,7 @@ class AdminApiController extends Controller
     {
         $product = Product::findOrFail($id);
         $product->delete();
+        CatalogCache::bump();
 
         return response()->json(['success' => true, 'message' => 'Product archived.']);
     }
@@ -865,6 +1021,7 @@ class AdminApiController extends Controller
 
         return response()->json([
             'success' => true,
+            'inr_rate' => $this->resolveAdminInrRate(),
             'orders' => $orders->items(),
             'pagination' => [
                 'current_page' => $orders->currentPage(),
@@ -987,6 +1144,7 @@ class AdminApiController extends Controller
 
         return response()->json([
             'success' => true,
+            'inr_rate' => $this->resolveAdminInrRate(),
             'coupons' => $coupons->items(),
             'pagination' => [
                 'current_page' => $coupons->currentPage(),
@@ -999,18 +1157,34 @@ class AdminApiController extends Controller
 
     public function storeCoupon(Request $request): JsonResponse
     {
+        $request->merge(['code' => strtoupper(trim((string) $request->input('code', '')))]);
+
         $validated = $request->validate([
-            'code' => ['required', 'string', 'max:64', 'unique:coupons,code'],
+            'code' => ['required', 'string', 'max:64', Rule::unique('coupons', 'code')->withoutTrashed()],
             'type' => ['required', 'in:percent,fixed'],
-            'value' => ['required', 'numeric', 'min:1', 'max:100000'],
+            'value' => ['required_without:value_inr', 'nullable', 'numeric', 'min:1', 'max:1000000'],
+            'value_inr' => ['required_without:value', 'nullable', 'numeric', 'min:1', 'max:10000000'],
             'min_order_value' => ['nullable', 'numeric', 'min:0'],
+            'min_order_value_inr' => ['nullable', 'numeric', 'min:0'],
             'max_discount' => ['nullable', 'numeric', 'min:0'],
             'usage_limit' => ['nullable', 'integer', 'min:1'],
             'usage_limit_per_user' => ['nullable', 'integer', 'min:1'],
             'is_active' => ['boolean'],
         ]);
 
-        $validated['code'] = strtoupper(trim($validated['code']));
+        $inrRate = $this->resolveAdminInrRate();
+        if (($validated['type'] ?? '') === 'fixed' && isset($validated['value_inr']) && $validated['value_inr'] !== null) {
+            $validated['value'] = round(((float) $validated['value_inr']) / $inrRate, 2);
+        } elseif (!isset($validated['value']) && isset($validated['value_inr'])) {
+            $validated['value'] = (float) $validated['value_inr'];
+        }
+        if (array_key_exists('min_order_value_inr', $validated)) {
+            $validated['min_order_value'] = $validated['min_order_value_inr'] !== null
+                ? round(((float) $validated['min_order_value_inr']) / $inrRate, 2)
+                : null;
+        }
+        unset($validated['value_inr'], $validated['min_order_value_inr']);
+
         $coupon = Coupon::create($validated);
 
         return response()->json(['success' => true, 'coupon' => $coupon, 'message' => 'Coupon created.']);
@@ -1196,7 +1370,7 @@ class AdminApiController extends Controller
                 'string',
                 'max:255',
                 'regex:/^[a-z0-9-]+$/',
-                Rule::unique('series', 'slug')->ignore($ignoreId),
+                Rule::unique('series', 'slug')->withoutTrashed()->ignore($ignoreId),
             ],
             'accent_color' => [$reqRule, 'string', 'max:32'],
             'cover_image' => ['nullable', 'string', 'max:500'],
@@ -1219,7 +1393,7 @@ class AdminApiController extends Controller
             $base = Str::slug($validated['name']) ?: 'series';
             $candidate = $base;
             $suffix = 2;
-            while (Series::where('slug', $candidate)->exists()) {
+            while (Series::withTrashed()->where('slug', $candidate)->exists()) {
                 $candidate = "{$base}-{$suffix}";
                 $suffix++;
             }
@@ -1256,6 +1430,7 @@ class AdminApiController extends Controller
         }
 
         $category = Category::create($validated);
+        CatalogCache::bump();
 
         return response()->json(['success' => true, 'category' => $category, 'message' => 'Category created.']);
     }
@@ -1263,6 +1438,7 @@ class AdminApiController extends Controller
     public function deleteCategory(int $id): JsonResponse
     {
         Category::findOrFail($id)->delete();
+        CatalogCache::bump();
 
         return response()->json(['success' => true, 'message' => 'Category deleted.']);
     }

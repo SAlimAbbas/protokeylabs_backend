@@ -29,7 +29,7 @@
                 @foreach ($order->items as $item)
                 <tr>
                     <td style="padding: 8px 0; border-bottom: 1px solid #1E1E1E;">
-                        {{ $item->product_name }}@if ($item->scale) ({{ $item->scale }} Scale)@endif
+                        {{ $item->product_name }}@if ($item->scale || $item->version) ({{ trim(($item->scale ? $item->scale . ' Scale' : '') . ($item->version ? ' — ' . $item->version : '')) }})@endif
                     </td>
                     <td style="text-align: center; padding: 8px 0; border-bottom: 1px solid #1E1E1E;">{{ $item->qty }}</td>
                     <td style="text-align: right; padding: 8px 0; border-bottom: 1px solid #1E1E1E;">${{ number_format((float) $item->subtotal, 2) }}</td>

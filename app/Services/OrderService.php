@@ -134,6 +134,7 @@ class OrderService
                 $unitPrice = $variation ? (float) $variation->price : (float) $product->price;
                 $sku = $variation ? ($variation->sku ?? $product->sku) : $product->sku;
                 $scale = $variation ? $variation->scale : null;
+                $version = $variation ? $variation->version : null;
                 $lineSubtotal = round($unitPrice * $item['qty'], 2);
                 $subtotal = round($subtotal + $lineSubtotal, 2);
 
@@ -142,6 +143,7 @@ class OrderService
                     'variation_id' => $variation?->id,
                     'product_name' => $product->name,
                     'scale' => $scale,
+                    'version' => $version,
                     'product_sku' => $sku,
                     'product_image' => $product->primaryImage?->url ?? '',
                     'product_series' => $product->series?->name ?? 'ProtoKeyLabs',
@@ -330,6 +332,9 @@ class OrderService
                 'variation_id' => $variation?->id,
                 'name' => $product->name,
                 'scale' => $variation ? $variation->scale : null,
+                'version' => $variation ? $variation->version : null,
+                'estimated_weeks_min' => (int) ($product->estimated_weeks_min ?? 4),
+                'estimated_weeks_max' => (int) ($product->estimated_weeks_max ?? 8),
                 'price' => $unitPrice,
                 'qty' => $item['qty'],
                 'subtotal' => $lineSubtotal,
@@ -388,6 +393,10 @@ class OrderService
                 'shipping_options' => [],
                 'estimated_days_min' => null,
                 'estimated_days_max' => null,
+                'estimated_weeks_min' => null,
+                'estimated_weeks_max' => null,
+                'product_estimated_weeks_min' => !empty($quotedItems) ? max(array_column($quotedItems, 'estimated_weeks_min')) : 4,
+                'product_estimated_weeks_max' => !empty($quotedItems) ? max(array_column($quotedItems, 'estimated_weeks_max')) : 8,
                 'cod_allowed' => null,
                 'zone_name' => null,
                 'shipping_country_code' => null,
@@ -449,6 +458,10 @@ class OrderService
             'shipping_options' => $options,
             'estimated_days_min' => $shippingPolicy['estimated_days_min'],
             'estimated_days_max' => $shippingPolicy['estimated_days_max'],
+            'estimated_weeks_min' => $shippingPolicy['estimated_weeks_min'],
+            'estimated_weeks_max' => $shippingPolicy['estimated_weeks_max'],
+            'product_estimated_weeks_min' => !empty($quotedItems) ? max(array_column($quotedItems, 'estimated_weeks_min')) : 4,
+            'product_estimated_weeks_max' => !empty($quotedItems) ? max(array_column($quotedItems, 'estimated_weeks_max')) : 8,
             'cod_allowed' => $codAllowed,
             'zone_name' => $shippingPolicy['zone_name'],
             'shipping_country_code' => $shippingPolicy['country_iso2'],

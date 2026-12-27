@@ -484,7 +484,7 @@ class AdminHomeContentController extends Controller
                 'string',
                 'max:140',
                 'regex:/^[a-z0-9-]+$/',
-                Rule::unique('collections', 'slug')->ignore($ignoreId),
+                Rule::unique('collections', 'slug')->withoutTrashed()->ignore($ignoreId),
             ],
             'description' => ['nullable', 'string', 'max:10000'],
             'cover_image' => ['nullable', 'string', 'max:500'],
@@ -512,7 +512,7 @@ class AdminHomeContentController extends Controller
             $base = Str::slug($validated['name']) ?: 'collection';
             $candidate = $base;
             $suffix = 2;
-            while (Collection::where('slug', $candidate)->when($ignoreId, fn ($q) => $q->where('id', '!=', $ignoreId))->exists()) {
+            while (Collection::withTrashed()->where('slug', $candidate)->when($ignoreId, fn ($q) => $q->where('id', '!=', $ignoreId))->exists()) {
                 $candidate = "{$base}-{$suffix}";
                 $suffix++;
             }

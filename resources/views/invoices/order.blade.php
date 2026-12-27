@@ -62,7 +62,7 @@
         <tbody>
             @foreach($order->items as $item)
             <tr>
-                <td><strong>{{ $item->product_name }}</strong></td>
+                <td><strong>{{ $item->product_name }}</strong>@if($item->scale || $item->version)<br><span style="font-size: 10px; color: #666;">{{ trim(($item->scale ? $item->scale . ' Scale' : '') . ($item->version ? ' · ' . $item->version : '')) }}</span>@endif</td>
                 <td>{{ $item->product_series ?? 'Collector Figure' }}</td>
                 <td style="text-align: center;">{{ $item->qty }}</td>
                 <td style="text-align: right;">${{ number_format($item->price, 2) }}</td>

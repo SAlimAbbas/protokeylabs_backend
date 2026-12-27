@@ -63,6 +63,7 @@ class OrderResource extends JsonResource
                     'variation_id' => $item->variation_id,
                     'product_name' => $item->product_name,
                     'scale' => $item->scale,
+                    'version' => $item->version,
                     'product_sku' => $item->product_sku,
                     'product_image' => $cld ? $cld->applyWatermarkToUrl($item->product_image) : $item->product_image,
                     'product_series' => $item->product_series,

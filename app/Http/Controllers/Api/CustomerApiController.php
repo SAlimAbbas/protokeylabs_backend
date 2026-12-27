@@ -708,6 +708,7 @@ class CustomerApiController extends Controller
 
         $qty = min(10, max(1, (int) ($validated['qty'] ?? 1)));
         $scale = $variation ? $variation->scale : null;
+        $version = $variation ? $variation->version : null;
 
         $existing = CartItem::where('user_id', $user->id)
             ->where('product_id', $product->id)
@@ -724,6 +725,8 @@ class CustomerApiController extends Controller
             $existing->qty = min(10, $existing->qty + $qty);
             if ($variation) {
                 $existing->variation_id = $variation->id;
+                $existing->scale = $scale;
+                $existing->version = $version;
             }
             $existing->save();
         } else {
@@ -731,6 +734,7 @@ class CustomerApiController extends Controller
                 'user_id' => $user->id,
                 'product_id' => $product->id,
                 'scale' => $scale,
+                'version' => $version,
                 'variation_id' => $variation?->id,
                 'qty' => $qty,
             ]);
@@ -1401,6 +1405,7 @@ class CustomerApiController extends Controller
             }
 
             $effectiveScale = $variation ? $variation->scale : null;
+            $effectiveVersion = $variation ? $variation->version : null;
 
             $existing = CartItem::where('user_id', $user->id)
                 ->where('product_id', $product->id)
@@ -1418,6 +1423,7 @@ class CustomerApiController extends Controller
                 if ($variation) {
                     $existing->variation_id = $variation->id;
                     $existing->scale = $effectiveScale;
+                    $existing->version = $effectiveVersion;
                 }
                 $existing->save();
             } else {
@@ -1425,6 +1431,7 @@ class CustomerApiController extends Controller
                     'user_id' => $user->id,
                     'product_id' => $product->id,
                     'scale' => $effectiveScale,
+                    'version' => $effectiveVersion,
                     'variation_id' => $variation?->id,
                     'qty' => $qty,
                 ]);
@@ -1465,14 +1472,18 @@ class CustomerApiController extends Controller
             $price = (float) $product->price;
             $stockQty = (int) $product->stock_qty;
 
+            $version = $item->version;
+
             if ($item->variation_id && $item->variation && $item->variation->product_id === $product->id) {
                 $price = (float) $item->variation->price;
                 $stockQty = (int) $item->variation->stock_qty;
+                $version = $item->variation->version ?? $version;
             } elseif ($item->scale) {
                 $var = $product->variations->firstWhere('scale', $item->scale);
                 if ($var) {
                     $price = (float) $var->price;
                     $stockQty = (int) $var->stock_qty;
+                    $version = $var->version ?? $version;
                 }
             }
 
@@ -1489,6 +1500,7 @@ class CustomerApiController extends Controller
                 'stock_qty' => $stockQty,
                 'series' => $product->series?->name ?? 'ProtoKeyLabs',
                 'scale' => $item->scale,
+                'version' => $version,
             ];
         })->filter()->values()->toArray();
     }

@@ -40,6 +40,7 @@ class AdminShippingController extends Controller
                 FILTER_VALIDATE_BOOLEAN
             ),
             'currency_rates' => $this->currencyRateService->getPublicRatesPayload(),
+            'inr_rate' => $this->currencyRateService->getRateForCurrency('INR') ?? 85.0,
         ]);
     }
 
@@ -149,11 +150,16 @@ class AdminShippingController extends Controller
     {
         $validated = $request->validate([
             'name' => ['required', 'string', 'max:120'],
-            'standard_rate_usd' => ['required', 'numeric', 'min:0', 'max:10000'],
+            'standard_rate_usd' => ['required_without:standard_rate_inr', 'nullable', 'numeric', 'min:0', 'max:10000'],
             'express_rate_usd' => ['nullable', 'numeric', 'min:0', 'max:10000'],
             'free_shipping_threshold_usd' => ['nullable', 'numeric', 'min:0', 'max:100000'],
-            'estimated_days_min' => ['required', 'integer', 'min:1', 'max:120'],
-            'estimated_days_max' => ['required', 'integer', 'min:1', 'max:120', 'gte:estimated_days_min'],
+            'standard_rate_inr' => ['required_without:standard_rate_usd', 'nullable', 'numeric', 'min:0', 'max:1000000'],
+            'express_rate_inr' => ['nullable', 'numeric', 'min:0', 'max:1000000'],
+            'free_shipping_threshold_inr' => ['nullable', 'numeric', 'min:0', 'max:10000000'],
+            'estimated_days_min' => ['required_without:estimated_weeks_min', 'nullable', 'integer', 'min:1', 'max:365'],
+            'estimated_days_max' => ['required_without:estimated_weeks_max', 'nullable', 'integer', 'min:1', 'max:365', 'gte:estimated_days_min'],
+            'estimated_weeks_min' => ['required_without:estimated_days_min', 'nullable', 'integer', 'min:1', 'max:52'],
+            'estimated_weeks_max' => ['required_without:estimated_days_max', 'nullable', 'integer', 'min:1', 'max:52', 'gte:estimated_weeks_min'],
             'cod_allowed' => ['boolean'],
             'is_active' => ['boolean'],
             'sort_order' => ['integer'],
@@ -162,6 +168,40 @@ class AdminShippingController extends Controller
             'countries.*.iso2' => ['required_with:countries', 'string', 'regex:/^[A-Za-z]{2}$/'],
             'countries.*.name' => ['required_with:countries', 'string', 'max:120'],
         ]);
+
+        $inrRate = $this->currencyRateService->getRateForCurrency('INR') ?? 85.0;
+        if (array_key_exists('standard_rate_inr', $validated) && $validated['standard_rate_inr'] !== null) {
+            $validated['standard_rate_usd'] = round(((float) $validated['standard_rate_inr']) / $inrRate, 2);
+        }
+        if (array_key_exists('express_rate_inr', $validated)) {
+            $validated['express_rate_usd'] = $validated['express_rate_inr'] !== null
+                ? round(((float) $validated['express_rate_inr']) / $inrRate, 2)
+                : null;
+        }
+        if (array_key_exists('free_shipping_threshold_inr', $validated)) {
+            $validated['free_shipping_threshold_usd'] = $validated['free_shipping_threshold_inr'] !== null
+                ? round(((float) $validated['free_shipping_threshold_inr']) / $inrRate, 2)
+                : null;
+        }
+        unset($validated['standard_rate_inr'], $validated['express_rate_inr'], $validated['free_shipping_threshold_inr']);
+
+        if (isset($validated['estimated_weeks_min']) && isset($validated['estimated_weeks_max'])) {
+            $wMin = (int) $validated['estimated_weeks_min'];
+            $wMax = (int) $validated['estimated_weeks_max'];
+            $validated['estimated_weeks_min'] = $wMin;
+            $validated['estimated_weeks_max'] = $wMax;
+            $validated['estimated_days_min'] = $wMin * 7;
+            $validated['estimated_days_max'] = $wMax * 7;
+        } else {
+            $dMin = (int) ($validated['estimated_days_min'] ?? 28);
+            $dMax = (int) ($validated['estimated_days_max'] ?? 56);
+            $wMin = max(1, (int) ceil($dMin / 7));
+            $wMax = max($wMin, (int) ceil($dMax / 7));
+            $validated['estimated_days_min'] = $dMin;
+            $validated['estimated_days_max'] = $dMax;
+            $validated['estimated_weeks_min'] = $wMin;
+            $validated['estimated_weeks_max'] = $wMax;
+        }
 
         $normalized = [];
         foreach ($validated['countries'] ?? [] as $row) {

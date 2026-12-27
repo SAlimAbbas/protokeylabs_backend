@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\ReleasesUniqueOnSoftDelete;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -10,9 +11,13 @@ use Illuminate\Support\Str;
 
 class Series extends Model
 {
-    use HasFactory, SoftDeletes;
+    use HasFactory, SoftDeletes, ReleasesUniqueOnSoftDelete;
 
     protected $table = 'series';
+
+    protected array $softDeleteUniqueColumns = [
+        'slug' => 255,
+    ];
 
     protected $fillable = [
         'name',

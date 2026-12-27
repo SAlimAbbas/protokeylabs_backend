@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\ReleasesUniqueOnSoftDelete;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -14,7 +15,12 @@ use Illuminate\Support\Str;
 
 class Product extends Model
 {
-    use HasFactory, SoftDeletes;
+    use HasFactory, SoftDeletes, ReleasesUniqueOnSoftDelete;
+
+    protected array $softDeleteUniqueColumns = [
+        'slug' => 255,
+        'sku' => 100,
+    ];
 
     protected $fillable = [
         'name',
@@ -27,11 +33,15 @@ class Product extends Model
         'brand_id',
         'price',
         'compare_price',
+        'price_inr',
+        'compare_price_inr',
         'sku',
         'weight_kg',
         'height_cm',
         'material',
         'stock_qty',
+        'estimated_weeks_min',
+        'estimated_weeks_max',
         'low_stock_threshold',
         'is_active',
         'is_featured',
@@ -47,12 +57,16 @@ class Product extends Model
         return [
             'price' => 'decimal:2',
             'compare_price' => 'decimal:2',
+            'price_inr' => 'decimal:2',
+            'compare_price_inr' => 'decimal:2',
             'weight_kg' => 'decimal:3',
             'height_cm' => 'decimal:1',
             'is_active' => 'boolean',
             'is_featured' => 'boolean',
             'is_new_arrival' => 'boolean',
             'stock_qty' => 'integer',
+            'estimated_weeks_min' => 'integer',
+            'estimated_weeks_max' => 'integer',
             'low_stock_threshold' => 'integer',
             'sort_order' => 'integer',
             'view_count' => 'integer',
@@ -63,7 +77,14 @@ class Product extends Model
     {
         static::creating(function (Product $product) {
             if (empty($product->slug)) {
-                $product->slug = Str::slug($product->name);
+                $base = Str::slug($product->name) ?: 'figure';
+                $candidate = $base;
+                $suffix = 2;
+                while (static::withTrashed()->where('slug', $candidate)->exists()) {
+                    $candidate = "{$base}-{$suffix}";
+                    $suffix++;
+                }
+                $product->slug = $candidate;
             }
         });
     }
