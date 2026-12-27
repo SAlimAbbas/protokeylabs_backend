@@ -438,6 +438,15 @@ class AdminCatalogInrVersionWeeksAndSoftDeleteTest extends TestCase
             'stock_qty' => 5,
             'is_default' => true,
         ]);
+        $secondVersion = $product->variations()->create([
+            'scale' => '1/6',
+            'version' => 'Without Mask',
+            'height_cm' => 30.0,
+            'price' => 100.00,
+            'price_inr' => 8500.00,
+            'stock_qty' => 5,
+            'is_default' => false,
+        ]);
 
         $cartRes = $this->postJson('/api/account/cart/add', [
             'product_id' => $product->id,
@@ -445,6 +454,20 @@ class AdminCatalogInrVersionWeeksAndSoftDeleteTest extends TestCase
             'qty' => 1,
         ])->assertOk();
         $this->assertSame('With Mask', $cartRes->json('items.0.version'));
+
+        $this->postJson('/api/account/cart/add', [
+            'product_id' => $product->id,
+            'variation_id' => $secondVersion->id,
+            'qty' => 1,
+        ])->assertOk();
+
+        // Removing only one version on the same 1/6 scale must leave the other version intact
+        $afterDelete = $this->deleteJson("/api/account/cart/{$product->id}", [
+            'scale' => '1/6',
+            'variation_id' => $secondVersion->id,
+        ])->assertOk();
+        $this->assertCount(1, $afterDelete->json('items'));
+        $this->assertSame('With Mask', $afterDelete->json('items.0.version'));
 
         $orderRes = $this->postJson('/api/checkout', [
             'items' => [['product_id' => $product->id, 'variation_id' => $variation->id, 'qty' => 1]],

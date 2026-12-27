@@ -755,20 +755,27 @@ class CustomerApiController extends Controller
         $validated = $request->validate([
             'qty' => ['required', 'integer', 'max:10'],
             'scale' => ['nullable', 'string', 'max:32'],
+            'variation_id' => ['nullable', 'integer'],
         ]);
 
         $qty = (int) $validated['qty'];
         $scale = $validated['scale'] ?? null;
+        $variationId = $validated['variation_id'] ?? null;
 
         $itemQuery = CartItem::where('user_id', $user->id)
-            ->where('product_id', $productId)
-            ->where(function ($q) use ($scale) {
+            ->where('product_id', $productId);
+
+        if ($variationId) {
+            $itemQuery->where('variation_id', (int) $variationId);
+        } else {
+            $itemQuery->where(function ($q) use ($scale) {
                 if ($scale) {
                     $q->where('scale', $scale);
                 } else {
                     $q->whereNull('scale')->orWhere('scale', '');
                 }
             });
+        }
 
         if ($qty <= 0) {
             $itemQuery->delete();
@@ -791,17 +798,24 @@ class CustomerApiController extends Controller
         /** @var User $user */
         $user = $request->user();
         $scale = $request->input('scale') ?: null;
+        $variationId = $request->input('variation_id');
 
-        CartItem::where('user_id', $user->id)
-            ->where('product_id', $productId)
-            ->where(function ($q) use ($scale) {
+        $query = CartItem::where('user_id', $user->id)
+            ->where('product_id', $productId);
+
+        if ($variationId) {
+            $query->where('variation_id', (int) $variationId);
+        } else {
+            $query->where(function ($q) use ($scale) {
                 if ($scale) {
                     $q->where('scale', $scale);
                 } else {
                     $q->whereNull('scale')->orWhere('scale', '');
                 }
-            })
-            ->delete();
+            });
+        }
+
+        $query->delete();
 
         return response()->json([
             'success' => true,

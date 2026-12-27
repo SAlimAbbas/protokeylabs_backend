@@ -43,7 +43,7 @@ class AdminProductRequest extends FormRequest
             'images.*.media_type' => ['nullable', 'in:image,video'],
             'images.*.thumbnail_url' => ['nullable', 'string', 'max:1000', 'regex:/^https:\/\/.+/i'],
             'images.*.is_primary' => ['nullable', 'boolean'],
-            'variations' => ['nullable', 'array', 'max:40'],
+            'variations' => ['nullable', 'array', 'max:100'],
             'variations.*.id' => ['nullable', 'integer'],
             'variations.*.scale' => ['required_with:variations', 'string', 'max:50'],
             'variations.*.scale_label' => ['nullable', 'string', 'max:120'],
