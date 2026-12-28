@@ -20,12 +20,12 @@ class ReviewResource extends JsonResource
             'title' => $this->title,
             'body' => $this->body,
             'image_url' => $imageUrl,
-            'is_verified_buyer' => $this->order_id !== null,
+            'is_verified_buyer' => $this->order_id !== null || (bool) $this->is_verified,
             'admin_reply' => $this->admin_reply,
             'admin_replied_at' => $this->admin_replied_at?->toIso8601String(),
             'created_at' => $this->created_at?->toIso8601String(),
             'user' => [
-                'name' => $this->user?->name ?? 'Collector',
+                'name' => $this->author_name ?: ($this->user?->name ?? 'Collector'),
                 'avatar' => $this->user?->avatar,
             ],
         ];

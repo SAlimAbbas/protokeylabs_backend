@@ -13,6 +13,7 @@ class Review extends Model
     protected $fillable = [
         'product_id',
         'user_id',
+        'author_name',
         'order_id',
         'rating',
         'title',
@@ -20,6 +21,7 @@ class Review extends Model
         'image_url',
         'image_path',
         'is_approved',
+        'is_verified',
         'admin_reply',
         'admin_replied_at',
     ];
@@ -29,6 +31,7 @@ class Review extends Model
         return [
             'rating' => 'integer',
             'is_approved' => 'boolean',
+            'is_verified' => 'boolean',
             'admin_replied_at' => 'datetime',
         ];
     }

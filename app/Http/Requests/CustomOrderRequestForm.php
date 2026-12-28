@@ -19,7 +19,7 @@ class CustomOrderRequestForm extends FormRequest
             'phone' => ['nullable', 'string', 'max:20', 'regex:/^[\d\s+\-()]{7,20}$/'],
             'character_name' => ['required', 'string', 'max:255'],
             'series_reference' => ['nullable', 'string', 'max:255'],
-            'size_preference' => ['required', 'in:chibi,standard,large'],
+            'size_preference' => ['required', 'in:1/8,1/6,1/4,life_size,chibi,standard,large'],
             'budget_range' => ['nullable', 'string', 'max:100'],
             'notes' => ['nullable', 'string', 'max:2000'],
             'reference_images' => ['nullable', 'array', 'max:5'],

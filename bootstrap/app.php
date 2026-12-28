@@ -53,7 +53,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->prepend(\App\Http\Middleware\EnforceTrustedHosts::class);
         $middleware->statefulApi();
 
-        $middleware->encryptCookies(except: ['pkl_oauth_nonce']);
+        $middleware->encryptCookies(except: ['pkl_oauth_nonce', 'pkl_admin_trusted_device']);
 
         $middleware->append(\App\Http\Middleware\SecurityHeaders::class);
 

@@ -32,7 +32,9 @@ class EnsureAdminAuthenticated
         // Verify session auth_version matches DB auth_version for session-based admin auth
         if ($request->hasSession() && Auth::guard('admin')->check()) {
             $sessionVersion = $request->session()->get('admin_auth_version');
-            if ($sessionVersion !== null && (int) $sessionVersion !== (int) $admin->auth_version) {
+            if ($sessionVersion === null && Auth::guard('admin')->viaRemember()) {
+                $request->session()->put('admin_auth_version', (int) ($admin->auth_version ?: 1));
+            } elseif ($sessionVersion !== null && (int) $sessionVersion !== (int) $admin->auth_version) {
                 Auth::guard('admin')->logout();
                 return response()->json(['message' => 'Session expired. Please sign in again.'], 401);
             }

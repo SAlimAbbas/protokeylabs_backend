@@ -47,6 +47,9 @@ use Illuminate\Validation\ValidationException;
 
 class AdminApiController extends Controller
 {
+    private const ADMIN_TRUSTED_DEVICE_COOKIE = 'pkl_admin_trusted_device';
+    private const ADMIN_REMEMBER_MINUTES = 43200; // 30 days
+
     public function __construct(
         protected SettingService $settingService,
         protected CloudinaryService $cloudinaryService,
@@ -65,7 +68,11 @@ class AdminApiController extends Controller
             'email' => ['required', 'email'],
             'password' => ['required', 'string'],
             'code' => ['nullable', 'string', 'max:32'],
+            'remember' => ['nullable', 'boolean'],
+            'remember_device' => ['nullable', 'boolean'],
         ]);
+
+        $rememberRequested = (bool) ($validated['remember'] ?? $validated['remember_device'] ?? false);
 
         $email = strtolower(trim($validated['email']));
         $bucket = sha1($email . '|' . $request->ip());
@@ -121,11 +128,16 @@ class AdminApiController extends Controller
             }
 
             $code = trim((string) ($validated['code'] ?? ''));
+            if ($code === '' && $this->hasValidTrustedDeviceCookie($request, $admin)) {
+                return $this->completeAdminLogin($request, $admin, true, true);
+            }
+
             if ($code === '') {
                 $mfaToken = bin2hex(random_bytes(32));
                 Cache::put("admin_mfa_challenge:{$mfaToken}", [
                     'admin_id' => $admin->id,
                     'ip' => $request->ip(),
+                    'remember' => $rememberRequested,
                 ], now()->addMinutes(5));
 
                 return response()->json([
@@ -139,9 +151,11 @@ class AdminApiController extends Controller
             if ($failureResponse = $this->attemptAdminMfaVerification($admin, $code, $request)) {
                 return $failureResponse;
             }
+
+            return $this->completeAdminLogin($request, $admin, $rememberRequested, $rememberRequested);
         }
 
-        return $this->completeAdminLogin($request, $admin);
+        return $this->completeAdminLogin($request, $admin, $rememberRequested, false);
     }
 
     public function verifyMfa(Request $request): JsonResponse
@@ -149,6 +163,8 @@ class AdminApiController extends Controller
         $validated = $request->validate([
             'mfa_token' => ['required', 'string', 'max:128'],
             'code' => ['required', 'string', 'max:32'],
+            'remember' => ['nullable', 'boolean'],
+            'remember_device' => ['nullable', 'boolean'],
         ]);
 
         $challengeKey = 'admin_mfa_challenge:' . $validated['mfa_token'];
@@ -179,9 +195,10 @@ class AdminApiController extends Controller
             return $failureResponse;
         }
 
+        $rememberDevice = (bool) ($validated['remember_device'] ?? $validated['remember'] ?? ($challenge['remember'] ?? false));
         Cache::forget($challengeKey);
 
-        return $this->completeAdminLogin($request, $admin);
+        return $this->completeAdminLogin($request, $admin, $rememberDevice, $rememberDevice);
     }
 
     public function mfaSetup(Request $request): JsonResponse
@@ -344,10 +361,17 @@ class AdminApiController extends Controller
         ]);
     }
 
-    protected function completeAdminLogin(Request $request, AdminUser $admin): JsonResponse
-    {
+    protected function completeAdminLogin(
+        Request $request,
+        AdminUser $admin,
+        bool $rememberSession = false,
+        bool $trustDevice = false
+    ): JsonResponse {
         $admin->refresh();
-        Auth::guard('admin')->login($admin);
+        if ($rememberSession) {
+            Auth::guard('admin')->setRememberDuration(self::ADMIN_REMEMBER_MINUTES);
+        }
+        Auth::guard('admin')->login($admin, $rememberSession);
         if ($request->hasSession()) {
             $request->session()->regenerate();
             $request->session()->put('admin_auth_version', (int) ($admin->auth_version ?: 1));
@@ -358,15 +382,86 @@ class AdminApiController extends Controller
             actorType: 'admin',
             actorId: $admin->id,
             actorEmail: $admin->email,
+            metadata: ['remember_30d' => $rememberSession, 'trusted_device' => $trustDevice],
             request: $request
         );
 
-        return response()->json([
+        $response = response()->json([
             'success' => true,
             'mfa_required' => false,
             'admin' => $this->formatAdmin($admin),
             'message' => 'Administrator session initialized.',
         ]);
+
+        if ($trustDevice && $admin->mfa_enabled) {
+            $response->withCookie($this->makeTrustedDeviceCookie($request, $admin));
+        }
+
+        return $response;
+    }
+
+    protected function trustedDeviceSigningKey(): string
+    {
+        return hash_hmac('sha256', 'admin-trusted-device-v1', (string) config('app.key'));
+    }
+
+    protected function trustedDeviceUaHash(Request $request): string
+    {
+        return hash('sha256', substr((string) $request->userAgent(), 0, 255));
+    }
+
+    protected function makeTrustedDeviceCookie(Request $request, AdminUser $admin)
+    {
+        $payload = [
+            'aid' => (int) $admin->id,
+            'av' => (int) ($admin->auth_version ?: 1),
+            'ua' => $this->trustedDeviceUaHash($request),
+            'exp' => now()->addMinutes(self::ADMIN_REMEMBER_MINUTES)->timestamp,
+        ];
+        $encoded = rtrim(strtr(base64_encode((string) json_encode($payload)), '+/', '-_'), '=');
+        $sig = hash_hmac('sha256', $encoded, $this->trustedDeviceSigningKey());
+
+        return cookie(
+            name: self::ADMIN_TRUSTED_DEVICE_COOKIE,
+            value: $encoded . '.' . $sig,
+            minutes: self::ADMIN_REMEMBER_MINUTES,
+            path: '/',
+            domain: config('session.domain'),
+            secure: (bool) config('session.secure', !app()->environment('local', 'testing')),
+            httpOnly: true,
+            raw: false,
+            sameSite: 'lax'
+        );
+    }
+
+    protected function hasValidTrustedDeviceCookie(Request $request, AdminUser $admin): bool
+    {
+        $raw = (string) $request->cookie(self::ADMIN_TRUSTED_DEVICE_COOKIE, '');
+        if ($raw === '' || !str_contains($raw, '.')) {
+            return false;
+        }
+        [$encoded, $sig] = explode('.', $raw, 2);
+        if ($encoded === '' || $sig === '') {
+            return false;
+        }
+        $expectedSig = hash_hmac('sha256', $encoded, $this->trustedDeviceSigningKey());
+        if (!hash_equals($expectedSig, $sig)) {
+            return false;
+        }
+        $padded = str_pad(strtr($encoded, '-_', '+/'), strlen($encoded) % 4 === 0 ? strlen($encoded) : strlen($encoded) + 4 - strlen($encoded) % 4, '=');
+        $decoded = json_decode((string) base64_decode($padded, true), true);
+        if (!is_array($decoded)) {
+            return false;
+        }
+        if (
+            (int) ($decoded['aid'] ?? 0) !== (int) $admin->id
+            || (int) ($decoded['av'] ?? 0) !== (int) ($admin->auth_version ?: 1)
+            || (int) ($decoded['exp'] ?? 0) < now()->timestamp
+        ) {
+            return false;
+        }
+
+        return hash_equals((string) ($decoded['ua'] ?? ''), $this->trustedDeviceUaHash($request));
     }
 
     protected function isAdminMfaLocked(AdminUser $admin): bool
@@ -477,6 +572,8 @@ class AdminApiController extends Controller
         /** @var AdminUser $admin */
         $admin = $request->attributes->get('admin_user');
         $admin->tokens()->delete();
+        $admin->setRememberToken(null);
+        $admin->save();
 
         if ($request->hasSession()) {
             Auth::guard('admin')->logout();
@@ -1231,6 +1328,80 @@ class AdminApiController extends Controller
                 'total' => $reviews->total(),
             ],
         ]);
+    }
+
+    public function storeReview(Request $request): JsonResponse
+    {
+        /** @var AdminUser $admin */
+        $admin = $request->attributes->get('admin_user');
+
+        $validated = $request->validate([
+            'product_id' => ['required', 'integer', 'exists:products,id'],
+            'author_name' => ['required', 'string', 'min:2', 'max:120'],
+            'rating' => ['required', 'integer', 'min:1', 'max:5'],
+            'title' => ['nullable', 'string', 'max:255'],
+            'body' => ['required', 'string', 'min:3', 'max:2000'],
+            'is_approved' => ['nullable', 'boolean'],
+            'is_verified' => ['nullable', 'boolean'],
+            'image' => ['nullable', 'file', 'image', 'mimes:jpeg,jpg,png,webp', 'max:4096'],
+        ]);
+
+        $imageUrl = null;
+        $imagePath = null;
+        if ($request->hasFile('image')) {
+            $file = $request->file('image');
+            try {
+                if ($this->cloudinaryService->isConfigured()) {
+                    $uploaded = $this->cloudinaryService->uploadMedia($file, 'protokeylabs/reviews');
+                    $imageUrl = $uploaded['url'] ?? null;
+                } else {
+                    $imagePath = $this->cloudinaryService->storePrivateImageStripExif($file, 'reviews', 'local');
+                }
+            } catch (\InvalidArgumentException $e) {
+                throw ValidationException::withMessages([
+                    'image' => [$e->getMessage()],
+                ]);
+            }
+        }
+
+        $review = Review::create([
+            'product_id' => (int) $validated['product_id'],
+            'user_id' => null,
+            'author_name' => trim($validated['author_name']),
+            'order_id' => null,
+            'rating' => (int) $validated['rating'],
+            'title' => !empty($validated['title']) ? trim((string) $validated['title']) : null,
+            'body' => trim($validated['body']),
+            'image_url' => $imageUrl,
+            'image_path' => $imagePath,
+            'is_approved' => $request->has('is_approved') ? $request->boolean('is_approved') : true,
+            'is_verified' => $request->has('is_verified') ? $request->boolean('is_verified') : true,
+        ]);
+
+        if ($imagePath !== null && $review->image_url === null) {
+            $review->image_url = "/api/reviews/{$review->id}/image";
+            $review->save();
+        }
+
+        CatalogCache::bump();
+        $review->load(['product:id,name,slug', 'user:id,name,avatar']);
+
+        $this->auditService->log(
+            action: 'review.created_by_admin',
+            actorType: 'admin',
+            actorId: $admin->id,
+            actorEmail: $admin->email,
+            targetType: 'review',
+            targetId: $review->id,
+            metadata: ['product_id' => $review->product_id, 'author_name' => $review->author_name],
+            request: $request
+        );
+
+        return response()->json([
+            'success' => true,
+            'review' => $review,
+            'message' => 'Customer review added.',
+        ], 201);
     }
 
     public function toggleReviewApproved(int $id): JsonResponse

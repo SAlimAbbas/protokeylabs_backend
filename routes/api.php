@@ -191,6 +191,7 @@ Route::middleware('cache.headers.mode:private')->prefix('admin')->group(function
         Route::delete('/coupons/{id}', [AdminApiController::class, 'deleteCoupon']);
 
         Route::get('/reviews', [AdminApiController::class, 'getReviews']);
+        Route::post('/reviews', [AdminApiController::class, 'storeReview']);
         Route::patch('/reviews/{id}/toggle-approved', [AdminApiController::class, 'toggleReviewApproved']);
         Route::post('/reviews/{id}/reply', [AdminApiController::class, 'replyReview']);
         Route::delete('/reviews/{id}', [AdminApiController::class, 'deleteReview']);

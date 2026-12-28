@@ -305,8 +305,13 @@ class HomeSectionService
                 if ($testimonials === null) {
                     $testimonials = Review::with(['user:id,name', 'product:id,name,slug'])
                         ->where('is_approved', true)
-                        ->whereNotNull('order_id')
-                        ->whereHas('user', fn ($q) => $q->whereNotNull('email_verified_at'))
+                        ->where(function ($q) {
+                            $q->where('is_verified', true)
+                                ->orWhere(function ($sub) {
+                                    $sub->whereNotNull('order_id')
+                                        ->whereHas('user', fn ($u) => $u->whereNotNull('email_verified_at'));
+                                });
+                        })
                         ->latest()
                         ->take(6)
                         ->get()
@@ -315,7 +320,7 @@ class HomeSectionService
                             'rating' => (int) $r->rating,
                             'title' => $r->title,
                             'body' => $r->body,
-                            'author_name' => $r->user?->name ?: 'Verified collector',
+                            'author_name' => $r->author_name ?: ($r->user?->name ?: 'Verified collector'),
                             'product_name' => $r->product?->name,
                             'product_slug' => $r->product?->slug,
                             'created_at' => $r->created_at?->toDateString(),
