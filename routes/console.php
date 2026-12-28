@@ -199,6 +199,7 @@ Artisan::command('app:migrate-custom-order-attachments', function () {
 })->purpose('Move legacy public custom-order reference images onto private local disk and normalize DB paths');
 
 Schedule::command('orders:expire-unpaid')->everyFiveMinutes();
+Schedule::command('queue:work --stop-when-empty --tries=3 --timeout=60')->everyMinute()->withoutOverlapping();
 
 Artisan::command('rates:refresh', function (CurrencyRateService $currencyRateService) {
     $res = $currencyRateService->refreshRates();

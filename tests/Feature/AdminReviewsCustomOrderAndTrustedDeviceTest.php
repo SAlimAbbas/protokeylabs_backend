@@ -2,8 +2,11 @@
 
 namespace Tests\Feature;
 
+use App\Mail\CustomOrderUpdatedMail;
+use App\Mail\OrderStatusUpdatedMail;
 use App\Models\AdminUser;
 use App\Models\CustomOrderRequest;
+use App\Models\Order;
 use App\Models\Product;
 use App\Models\Review;
 use App\Services\CaptchaService;
@@ -12,6 +15,7 @@ use App\Services\TotpService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -202,5 +206,102 @@ class AdminReviewsCustomOrderAndTrustedDeviceTest extends TestCase
                 'password' => $password,
             ])->assertOk();
         $this->assertTrue((bool) $afterRotation->json('mfa_required'));
+    }
+
+    public function test_custom_order_and_order_lifecycle_updates_queue_customer_emails(): void
+    {
+        Mail::fake();
+
+        $mockCaptcha = $this->createMock(CaptchaService::class);
+        $mockCaptcha->method('verifyOrFail');
+        $this->app->instance(CaptchaService::class, $mockCaptcha);
+
+        $subRes = $this->postJson('/api/custom-orders', [
+            'name' => 'Dev Collector',
+            'email' => 'client-custom@example.com',
+            'character_name' => 'Gojo Satoru',
+            'size_preference' => 'life_size',
+            'captcha_id' => 'skip',
+            'captcha_code' => 'SKIP1',
+        ])->assertOk();
+
+        $ref = (string) $subRes->json('reference_number');
+        $cor = CustomOrderRequest::where('reference_number', $ref)->firstOrFail();
+
+        Mail::assertQueued(CustomOrderUpdatedMail::class, function (CustomOrderUpdatedMail $mail) {
+            return $mail->hasTo('client-custom@example.com') && $mail->isSubmissionAck === true;
+        });
+
+        $admin = AdminUser::create([
+            'name' => 'Mail Admin',
+            'email' => 'mail-admin@protokeylab.com',
+            'password' => Hash::make('VeryStrongPass#2026!'),
+            'is_super_admin' => true,
+        ]);
+        Sanctum::actingAs($admin, ['admin'], 'sanctum');
+
+        $this->putJson("/api/admin/custom-orders/{$cor->id}", [
+            'status' => 'quoted',
+            'quoted_price' => 450.00,
+            'admin_notes' => '1:1 life-size sculpt quote includes reinforced crate.',
+        ])->assertOk();
+
+        Mail::assertQueued(CustomOrderUpdatedMail::class, function (CustomOrderUpdatedMail $mail) {
+            if (!$mail->hasTo('client-custom@example.com') || $mail->isSubmissionAck) {
+                return false;
+            }
+            $html = $mail->render();
+            return str_contains($html, '$450.00 USD')
+                && str_contains($html, 'Quoted')
+                && str_contains($html, 'reinforced crate');
+        });
+
+        $order = Order::create([
+            'status' => 'confirmed',
+            'payment_status' => 'paid',
+            'payment_method' => 'razorpay',
+            'subtotal' => 100.00,
+            'shipping_charge' => 10.00,
+            'total' => 110.00,
+            'guest_email' => 'order-client@example.com',
+            'shipping_name' => 'Order Buyer',
+            'shipping_phone' => '+919876543210',
+            'shipping_address_line1' => '22 Studio Lane',
+            'shipping_city' => 'Kanpur',
+            'shipping_state' => 'UP',
+            'shipping_pincode' => '208001',
+            'shipping_country' => 'India',
+            'shipping_method' => 'standard',
+        ]);
+
+        $this->putJson("/api/admin/orders/{$order->id}/status", [
+            'status' => 'processing',
+            'note' => 'Airbrushing started in studio.',
+        ])->assertOk();
+
+        Mail::assertQueued(OrderStatusUpdatedMail::class, function (OrderStatusUpdatedMail $mail) {
+            if (!$mail->hasTo('order-client@example.com')) {
+                return false;
+            }
+            $html = $mail->render();
+            return str_contains($html, 'Processing')
+                && str_contains($html, 'Airbrushing started in studio.');
+        });
+
+        $this->putJson("/api/admin/orders/{$order->id}/tracking", [
+            'shipping_carrier' => 'DTDC Express',
+            'tracking_number' => 'DTDC99887766',
+            'tracking_url' => 'https://track.dtdc.example/DTDC99887766',
+        ])->assertOk();
+
+        Mail::assertQueued(OrderStatusUpdatedMail::class, function (OrderStatusUpdatedMail $mail) {
+            if (!$mail->hasTo('order-client@example.com') || !$mail->trackingUpdated) {
+                return false;
+            }
+            $html = $mail->render();
+            return str_contains($html, 'DTDC Express')
+                && str_contains($html, 'DTDC99887766')
+                && str_contains($html, 'https://track.dtdc.example/DTDC99887766');
+        });
     }
 }

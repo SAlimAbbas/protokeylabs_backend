@@ -13,6 +13,7 @@ use App\Http\Resources\SeriesResource;
 use App\Jobs\IncrementProductViewJob;
 use App\Support\CatalogCache;
 use App\Mail\ContactMessageMail;
+use App\Mail\CustomOrderUpdatedMail;
 use App\Models\Category;
 use App\Models\Collection;
 use App\Models\ContactMessage;
@@ -559,6 +560,16 @@ class StorefrontApiController extends Controller
             link: '/admin/custom-orders',
             data: ['custom_order_id' => $customOrder->id, 'reference_number' => $customOrder->reference_number]
         );
+
+        if (is_string($customOrder->email) && trim($customOrder->email) !== '') {
+            try {
+                Mail::to(trim($customOrder->email))->queue(new CustomOrderUpdatedMail($customOrder, true));
+            } catch (\Throwable $e) {
+                \Illuminate\Support\Facades\Log::warning('Custom order confirmation mail failed: ' . $e->getMessage(), [
+                    'custom_order_id' => $customOrder->id,
+                ]);
+            }
+        }
 
         return response()->json([
             'success' => true,

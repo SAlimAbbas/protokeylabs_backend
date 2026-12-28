@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Mail\OrderConfirmationMail;
+use App\Mail\OrderStatusUpdatedMail;
 use App\Models\AdminUser;
 use App\Models\Coupon;
 use App\Models\Order;
@@ -776,6 +777,13 @@ class OrderService
                 );
             }
 
+            $this->dispatchOrderStatusEmail(
+                $locked,
+                'Order Cancelled',
+                $reason ?: 'Your order has been cancelled.',
+                $fromStatus
+            );
+
             return true;
         });
     }
@@ -886,6 +894,13 @@ class OrderService
                 );
             }
 
+            $this->dispatchOrderStatusEmail(
+                $locked,
+                'Order Status Updated — ' . ucfirst($toStatus),
+                $note ?: "Your order status has been updated to " . ucfirst($toStatus) . '.',
+                $fromStatus
+            );
+
             return $locked->fresh(['items', 'statusHistories', 'user:id,name,email']);
         });
     }
@@ -968,6 +983,13 @@ class OrderService
                 targetId: $locked->id,
                 metadata: ['order_number' => $locked->order_number, 'refund_id' => $refundId],
                 request: $request
+            );
+
+            $this->dispatchOrderStatusEmail(
+                $locked,
+                'Order Refund Processed',
+                "Your refund ({$refundId}) has been processed.",
+                $locked->status
             );
 
             return $locked->fresh(['items', 'statusHistories', 'user:id,name,email']);
@@ -1125,6 +1147,14 @@ class OrderService
                 );
             }
 
+            $this->dispatchOrderStatusEmail(
+                $locked,
+                'Shipping & Courier Details Updated',
+                "Courier: {$trackingData['shipping_carrier']} · Tracking #: {$trackingData['tracking_number']}",
+                $fromStatus !== $nextStatus ? $fromStatus : null,
+                true
+            );
+
             return $locked->fresh(['items', 'statusHistories', 'user:id,name,email']);
         });
     }
@@ -1148,6 +1178,38 @@ class OrderService
                 }
             } catch (\Throwable $e) {
                 Log::warning('Order confirmation mail dispatch failed: ' . $e->getMessage(), [
+                    'order_id' => $orderId,
+                ]);
+            }
+        });
+    }
+
+    protected function dispatchOrderStatusEmail(
+        Order $order,
+        string $headline,
+        ?string $statusNote = null,
+        ?string $previousStatus = null,
+        bool $trackingUpdated = false
+    ): void {
+        $order->loadMissing(['user:id,email', 'items']);
+        $recipient = $order->user?->email ?? $order->guest_email;
+        if (!is_string($recipient) || trim($recipient) === '') {
+            return;
+        }
+
+        $email = trim($recipient);
+        $orderId = $order->id;
+
+        DB::afterCommit(function () use ($orderId, $email, $headline, $statusNote, $previousStatus, $trackingUpdated) {
+            try {
+                $freshOrder = Order::with(['items'])->find($orderId);
+                if ($freshOrder) {
+                    Mail::to($email)->queue(
+                        new OrderStatusUpdatedMail($freshOrder, $headline, $statusNote, $previousStatus, $trackingUpdated)
+                    );
+                }
+            } catch (\Throwable $e) {
+                Log::warning('Order status update mail dispatch failed: ' . $e->getMessage(), [
                     'order_id' => $orderId,
                 ]);
             }

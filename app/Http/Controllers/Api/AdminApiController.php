@@ -8,6 +8,7 @@ use App\Http\Requests\AdminProductRequest;
 use App\Http\Requests\AdminReviewReplyRequest;
 use App\Http\Requests\AdminSettingsRequest;
 use App\Http\Requests\AdminTrackingRequest;
+use App\Mail\CustomOrderUpdatedMail;
 use App\Models\AdminUser;
 use App\Models\Category;
 use App\Models\ContactMessage;
@@ -40,6 +41,8 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
@@ -1474,6 +1477,16 @@ class AdminApiController extends Controller
                 link: '/custom-order',
                 data: ['custom_order_id' => $cor->id, 'status' => $cor->status]
             );
+        }
+
+        if (is_string($cor->email) && trim($cor->email) !== '') {
+            try {
+                Mail::to(trim($cor->email))->queue(new CustomOrderUpdatedMail($cor, false));
+            } catch (\Throwable $e) {
+                Log::warning('Custom order update mail dispatch failed: ' . $e->getMessage(), [
+                    'custom_order_id' => $cor->id,
+                ]);
+            }
         }
 
         return response()->json(['success' => true, 'customOrder' => $cor, 'message' => 'Commission updated.']);
