@@ -121,12 +121,20 @@ class ProductFilterService
         $paginator = $productQuery->paginate($filters['per_page'], ['products.*'], 'page', $filters['page']);
 
         // Dynamic price bounds for current category/search + active attribute/brand filters (excluding price)
+        $inrRate = app(CurrencyRateService::class)->getRateForCurrency('INR') ?: 85.0;
         $priceAgg = $this->buildFilteredQuery($filters, 'price')
-            ->selectRaw('MIN(products.price) as min_price, MAX(products.price) as max_price')
+            ->selectRaw(
+                'MIN(products.price) as min_price, MAX(products.price) as max_price, '
+                . 'MIN(COALESCE(products.price_inr, ROUND(products.price * ?, 2))) as min_price_inr, '
+                . 'MAX(COALESCE(products.price_inr, ROUND(products.price * ?, 2))) as max_price_inr',
+                [$inrRate, $inrRate]
+            )
             ->first();
 
         $minPrice = $priceAgg && $priceAgg->min_price !== null ? (float) floor((float) $priceAgg->min_price) : 0.0;
         $maxPrice = $priceAgg && $priceAgg->max_price !== null ? (float) ceil((float) $priceAgg->max_price) : 0.0;
+        $minPriceInr = $priceAgg && $priceAgg->min_price_inr !== null ? round((float) $priceAgg->min_price_inr, 2) : round($minPrice * $inrRate, 2);
+        $maxPriceInr = $priceAgg && $priceAgg->max_price_inr !== null ? round((float) $priceAgg->max_price_inr, 2) : round($maxPrice * $inrRate, 2);
 
         // Dynamic brands facet (self-excluding so user can multi-select brands freely)
         $brandSubquery = $this->buildFilteredQuery($filters, 'brands')->select('products.id');
@@ -179,6 +187,8 @@ class ProductFilterService
             'brands' => $brandsFacet,
             'min_price' => $minPrice,
             'max_price' => $maxPrice,
+            'min_price_inr' => $minPriceInr,
+            'max_price_inr' => $maxPriceInr,
             'series' => SeriesResource::collection($allSeries)->resolve(),
             'categories' => CategoryResource::collection($allCategories)->resolve(),
         ];

@@ -699,44 +699,31 @@ class AdminApiController extends Controller
     }
 
     /**
-     * Normalize price/compare_price between INR (authoritative studio base) and USD (storefront/checkout base),
-     * enforcing that saved INR prices cannot be decreased on subsequent edits.
+     * Normalize price/compare_price between INR (authoritative studio base) and USD (storefront/checkout base).
      *
      * @return array{price: float, price_inr: float, compare_price: ?float, compare_price_inr: ?float}
      */
-    protected function normalizePricingFields(
-        array $input,
-        float $inrRate,
-        ?float $existingFloorInr = null,
-        string $errorKey = 'price_inr',
-        float $tolerance = 0.01
-    ): array {
+    protected function normalizePricingFields(array $input, float $inrRate): array
+    {
         $hasInr = array_key_exists('price_inr', $input) && $input['price_inr'] !== null && $input['price_inr'] !== '';
         if ($hasInr) {
-            $priceInr = round((float) $input['price_inr'], 2);
+            $priceInr = max(0, round((float) $input['price_inr'], 2));
             $priceUsd = round($priceInr / $inrRate, 2);
         } else {
-            $priceUsd = round((float) ($input['price'] ?? 0), 2);
+            $priceUsd = max(0, round((float) ($input['price'] ?? 0), 2));
             $priceInr = round($priceUsd * $inrRate, 2);
-        }
-
-        if ($existingFloorInr !== null && $existingFloorInr > 0 && $priceInr + $tolerance < $existingFloorInr) {
-            throw ValidationException::withMessages([
-                $errorKey => [
-                    'Price cannot be decreased below ₹' . number_format($existingFloorInr, 2) . ' INR (prices can stay the same or increase).',
-                ],
-            ]);
         }
 
         $compareInr = null;
         $compareUsd = null;
         $hasCompareInr = array_key_exists('compare_price_inr', $input)
             && $input['compare_price_inr'] !== null
-            && $input['compare_price_inr'] !== '';
+            && $input['compare_price_inr'] !== ''
+            && (float) $input['compare_price_inr'] > 0;
         if ($hasCompareInr) {
             $compareInr = round((float) $input['compare_price_inr'], 2);
             $compareUsd = round($compareInr / $inrRate, 2);
-        } elseif (!empty($input['compare_price'])) {
+        } elseif (!empty($input['compare_price']) && (float) $input['compare_price'] > 0) {
             $compareUsd = round((float) $input['compare_price'], 2);
             $compareInr = round($compareUsd * $inrRate, 2);
         }
@@ -747,6 +734,34 @@ class AdminApiController extends Controller
             'compare_price' => $compareUsd,
             'compare_price_inr' => $compareInr,
         ];
+    }
+
+    /**
+     * Sanitize custom text specification fields configured by admin for non-scale / custom products.
+     *
+     * @return array<int, array{label: string, value: string}>
+     */
+    protected function sanitizeCustomFields(mixed $raw): array
+    {
+        if (!is_array($raw)) {
+            return [];
+        }
+        $clean = [];
+        foreach (array_slice($raw, 0, 20) as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $label = mb_substr(trim((string) ($entry['label'] ?? '')), 0, 80);
+            $value = mb_substr(trim((string) ($entry['value'] ?? '')), 0, 250);
+            if ($label === '' || $value === '') {
+                continue;
+            }
+            $clean[] = [
+                'label' => $label,
+                'value' => $value,
+            ];
+        }
+        return $clean;
     }
 
     /**
@@ -784,14 +799,18 @@ class AdminApiController extends Controller
         $basePrices = $this->normalizePricingFields($validated, $inrRate);
         $weeksMin = (int) ($validated['estimated_weeks_min'] ?? 4);
         $weeksMax = max($weeksMin, (int) ($validated['estimated_weeks_max'] ?? 8));
+        $hasScales = array_key_exists('has_scales', $validated) ? (bool) $validated['has_scales'] : true;
+        $customFields = $this->sanitizeCustomFields($validated['custom_fields'] ?? []);
 
-        $productData = collect($validated)->except(['images', 'variations'])->toArray();
+        $productData = collect($validated)->except(['images', 'variations', 'custom_fields'])->toArray();
         $productData = array_merge($productData, $basePrices, [
+            'has_scales' => $hasScales,
+            'custom_fields' => !empty($customFields) ? $customFields : null,
             'estimated_weeks_min' => $weeksMin,
             'estimated_weeks_max' => $weeksMax,
         ]);
 
-        $product = DB::transaction(function () use ($validated, $productData, $inrRate) {
+        $product = DB::transaction(function () use ($validated, $productData, $inrRate, $hasScales) {
             $product = Product::create($productData);
 
             $savedImageUrls = [];
@@ -819,10 +838,13 @@ class AdminApiController extends Controller
                     $version = isset($v['version']) && trim((string) $v['version']) !== ''
                         ? trim((string) $v['version'])
                         : null;
+                    $rawScale = isset($v['scale']) ? trim((string) $v['scale']) : '';
+                    $scale = $rawScale !== '' ? $rawScale : 'Standard';
+                    $defaultLabel = $scale === 'Standard' ? 'Standard' : ($scale . ' Scale');
                     ProductVariation::create([
                         'product_id' => $product->id,
-                        'scale' => $v['scale'],
-                        'scale_label' => $v['scale_label'] ?? ($v['scale'] . ' Scale'),
+                        'scale' => $scale,
+                        'scale_label' => $v['scale_label'] ?? $defaultLabel,
                         'version' => $version,
                         'version_extra_inr' => round((float) ($v['version_extra_inr'] ?? 0), 2),
                         'height_cm' => $v['height_cm'] ?? $product->height_cm,
@@ -830,7 +852,7 @@ class AdminApiController extends Controller
                         'compare_price' => $varPrices['compare_price'],
                         'price_inr' => $varPrices['price_inr'],
                         'compare_price_inr' => $varPrices['compare_price_inr'],
-                        'sku' => $v['sku'] ?? ($product->sku . '-' . $v['scale']),
+                        'sku' => $v['sku'] ?? ($product->sku ? ($product->sku . '-' . $scale) : null),
                         'stock_qty' => $v['stock_qty'],
                         'is_default' => !empty($v['is_default']) || $idx === 0,
                         'sort_order' => $idx,
@@ -840,10 +862,12 @@ class AdminApiController extends Controller
             } else {
                 ProductVariation::create([
                     'product_id' => $product->id,
-                    'scale' => '1/6',
-                    'scale_label' => '1/6 Scale Standard (' . ($product->height_cm ?? 26.0) . ' cm)',
+                    'scale' => $hasScales ? '1/6' : 'Standard',
+                    'scale_label' => $hasScales
+                        ? ('1/6 Scale Standard (' . ($product->height_cm ?? 26.0) . ' cm)')
+                        : 'Standard',
                     'version' => null,
-                    'height_cm' => $product->height_cm ?? 26.0,
+                    'height_cm' => $product->height_cm,
                     'price' => $product->price,
                     'compare_price' => $product->compare_price,
                     'price_inr' => $product->price_inr,
@@ -885,48 +909,21 @@ class AdminApiController extends Controller
         }
 
         $inrRate = $this->resolveAdminInrRate();
-        $hasVariationsInput = !empty($validated['variations']);
-
-        if (!$hasVariationsInput) {
-            $existingProductFloor = $product->price_inr !== null
-                ? (float) $product->price_inr
-                : round(((float) $product->price) * $inrRate, 2);
-            $baseTolerance = $product->price_inr !== null ? 0.01 : 1.00;
-            $basePrices = $this->normalizePricingFields($validated, $inrRate, $existingProductFloor, 'price_inr', $baseTolerance);
-        } else {
-            $basePrices = $this->normalizePricingFields($validated, $inrRate);
-            $minVariationInr = null;
-            foreach ($validated['variations'] as $idx => $v) {
-                $existingVar = !empty($v['id'])
-                    ? $product->variations()->where('id', (int) $v['id'])->first()
-                    : null;
-                $varFloor = null;
-                $varTolerance = 0.01;
-                if ($existingVar) {
-                    $varFloor = $existingVar->price_inr !== null
-                        ? (float) $existingVar->price_inr
-                        : round(((float) $existingVar->price) * $inrRate, 2);
-                    $varTolerance = $existingVar->price_inr !== null ? 0.01 : 1.00;
-                }
-                $checkedVar = $this->normalizePricingFields($v, $inrRate, $varFloor, "variations.{$idx}.price_inr", $varTolerance);
-                $minVariationInr = $minVariationInr === null
-                    ? $checkedVar['price_inr']
-                    : min($minVariationInr, $checkedVar['price_inr']);
-            }
-            if ($minVariationInr !== null && $basePrices['price_inr'] + 0.01 < $minVariationInr) {
-                throw ValidationException::withMessages([
-                    'price_inr' => [
-                        'Base price cannot be lower than ₹' . number_format($minVariationInr, 2) . ' INR.',
-                    ],
-                ]);
-            }
-        }
+        $basePrices = $this->normalizePricingFields($validated, $inrRate);
+        $hasScales = array_key_exists('has_scales', $validated)
+            ? (bool) $validated['has_scales']
+            : (bool) ($product->has_scales ?? true);
 
         $weeksMin = (int) ($validated['estimated_weeks_min'] ?? $product->estimated_weeks_min ?? 4);
         $weeksMax = max($weeksMin, (int) ($validated['estimated_weeks_max'] ?? $product->estimated_weeks_max ?? 8));
 
-        $productData = collect($validated)->except(['images', 'variations'])->toArray();
+        $productData = collect($validated)->except(['images', 'variations', 'custom_fields'])->toArray();
+        if (array_key_exists('custom_fields', $validated)) {
+            $customFields = $this->sanitizeCustomFields($validated['custom_fields']);
+            $productData['custom_fields'] = !empty($customFields) ? $customFields : null;
+        }
         $productData = array_merge($productData, $basePrices, [
+            'has_scales' => $hasScales,
             'estimated_weeks_min' => $weeksMin,
             'estimated_weeks_max' => $weeksMax,
         ]);
@@ -967,10 +964,13 @@ class AdminApiController extends Controller
                     $version = isset($v['version']) && trim((string) $v['version']) !== ''
                         ? trim((string) $v['version'])
                         : null;
+                    $rawScale = isset($v['scale']) ? trim((string) $v['scale']) : '';
+                    $scale = $rawScale !== '' ? $rawScale : 'Standard';
+                    $defaultLabel = $scale === 'Standard' ? 'Standard' : ($scale . ' Scale');
 
                     $attrs = [
-                        'scale' => $v['scale'],
-                        'scale_label' => $v['scale_label'] ?? ($v['scale'] . ' Scale'),
+                        'scale' => $scale,
+                        'scale_label' => $v['scale_label'] ?? $defaultLabel,
                         'version' => $version,
                         'version_extra_inr' => round((float) ($v['version_extra_inr'] ?? 0), 2),
                         'height_cm' => $v['height_cm'] ?? $product->height_cm,
@@ -978,7 +978,7 @@ class AdminApiController extends Controller
                         'compare_price' => $varPrices['compare_price'],
                         'price_inr' => $varPrices['price_inr'],
                         'compare_price_inr' => $varPrices['compare_price_inr'],
-                        'sku' => $v['sku'] ?? ($product->sku . '-' . $v['scale']),
+                        'sku' => $v['sku'] ?? ($product->sku ? ($product->sku . '-' . $scale) : null),
                         'stock_qty' => $v['stock_qty'],
                         'is_default' => !empty($v['is_default']) || $idx === 0,
                         'sort_order' => $idx,

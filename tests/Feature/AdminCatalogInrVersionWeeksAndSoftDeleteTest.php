@@ -52,7 +52,7 @@ class AdminCatalogInrVersionWeeksAndSoftDeleteTest extends TestCase
         ]);
     }
 
-    public function test_admin_inr_pricing_enforces_no_decrease_floor_and_converts_usd(): void
+    public function test_admin_inr_pricing_allows_free_edits_without_floor_and_keeps_compare_null_by_default(): void
     {
         $admin = $this->makeAdmin();
         Sanctum::actingAs($admin, ['admin'], 'sanctum');
@@ -150,33 +150,12 @@ class AdminCatalogInrVersionWeeksAndSoftDeleteTest extends TestCase
             ],
         ])->assertOk();
 
-        // Lowering base price_inr below minimum variation price (15000) must fail with 422
-        $this->putJson("/api/admin/products/{$productId}", [
+        // Admin can freely lower or raise prices on subsequent edits without any minimum price restriction
+        $lowerRes = $this->putJson("/api/admin/products/{$productId}", [
             'name' => 'Ichigo Kurosaki Statue',
             'sku' => 'PKL-BL-001',
-            'price_inr' => 14500,
-            'short_description' => 'Hand-painted 1/6 resin statue.',
-            'description' => '<p>Detailed Hollow Mask release.</p>',
-            'stock_qty' => 6,
-            'estimated_weeks_min' => 4,
-            'estimated_weeks_max' => 8,
-            'variations' => [
-                [
-                    'id' => $vars[0]['id'],
-                    'scale' => '1/6',
-                    'version' => 'Without Mask',
-                    'price_inr' => 15000,
-                    'stock_qty' => 4,
-                    'is_default' => true,
-                ],
-            ],
-        ])->assertStatus(422);
-
-        // Lowering variation price_inr below saved 15000 must fail with 422
-        $this->putJson("/api/admin/products/{$productId}", [
-            'name' => 'Ichigo Kurosaki Statue',
-            'sku' => 'PKL-BL-001',
-            'price_inr' => 15000,
+            'price_inr' => 14000,
+            'compare_price_inr' => null,
             'short_description' => 'Hand-painted 1/6 resin statue.',
             'description' => '<p>Detailed Hollow Mask release.</p>',
             'stock_qty' => 6,
@@ -188,13 +167,18 @@ class AdminCatalogInrVersionWeeksAndSoftDeleteTest extends TestCase
                     'scale' => '1/6',
                     'version' => 'Without Mask',
                     'price_inr' => 14000,
+                    'compare_price_inr' => null,
                     'stock_qty' => 4,
                     'is_default' => true,
                 ],
             ],
-        ])->assertStatus(422);
+        ])->assertOk();
 
-        // Legacy product with null price_inr being saved in rounded INR (within 1 INR tolerance) must succeed
+        $this->assertEquals(14000.0, (float) $lowerRes->json('product.price_inr'));
+        $this->assertNull($lowerRes->json('product.compare_price'));
+        $this->assertNull($lowerRes->json('product.compare_price_inr'));
+
+        // Raising or editing again succeeds cleanly without any floor lock
         $legacy = Product::create([
             'name' => 'Legacy USD Statue',
             'price' => 89.99,
@@ -486,5 +470,53 @@ class AdminCatalogInrVersionWeeksAndSoftDeleteTest extends TestCase
         ])->assertOk();
 
         $this->assertSame('With Mask', $orderRes->json('order.items.0.version'));
+    }
+
+    public function test_non_scale_product_with_custom_fields_and_exact_fixed_inr_quote(): void
+    {
+        CurrencyRate::updateOrCreate(['code' => 'INR'], ['rate' => 92.9513, 'fetched_at' => now()]);
+        Cache::flush();
+
+        $admin = $this->makeAdmin();
+        Sanctum::actingAs($admin, ['admin'], 'sanctum');
+
+        $createRes = $this->postJson('/api/admin/products', [
+            'name' => 'Hollow Knight Artisan Keycaps',
+            'sku' => 'PKL-KC-001',
+            'price_inr' => 24000,
+            'short_description' => 'Hand-cast artisan resin keycap set.',
+            'description' => '<p>MX cross-stem artisan resin keycaps.</p>',
+            'stock_qty' => 5,
+            'has_scales' => false,
+            'custom_fields' => [
+                ['label' => 'Keycap Profile', 'value' => 'OEM R1'],
+                ['label' => 'Switch Stem', 'value' => 'Cherry MX Cross'],
+            ],
+            'is_active' => true,
+        ])->assertOk();
+
+        $slug = (string) $createRes->json('product.slug');
+        $productId = (int) $createRes->json('product.id');
+
+        $this->assertFalse((bool) $createRes->json('product.has_scales'));
+        $this->assertNull($createRes->json('product.compare_price'));
+        $this->assertNull($createRes->json('product.compare_price_inr'));
+        $this->assertCount(2, $createRes->json('product.custom_fields'));
+        $this->assertSame('Standard', $createRes->json('product.variations.0.scale'));
+
+        $publicRes = $this->getJson("/api/products/{$slug}")->assertOk();
+        $this->assertFalse((bool) $publicRes->json('product.has_scales'));
+        $this->assertSame('Keycap Profile', $publicRes->json('product.custom_fields.0.label'));
+        $this->assertSame('OEM R1', $publicRes->json('product.custom_fields.0.value'));
+        $this->assertEquals(24000.0, (float) $publicRes->json('product.price_inr'));
+
+        // Even with non-round FX rate (92.9513), INR checkout quote keeps exact 24000.00 INR item total (not 24000.03)
+        $quoteRes = $this->postJson('/api/checkout/quote', [
+            'items' => [['product_id' => $productId, 'qty' => 1]],
+            'display_currency' => 'INR',
+        ])->assertOk();
+
+        $this->assertEquals(24000.0, (float) $quoteRes->json('quote.display_total'));
+        $this->assertEquals(24000.0, (float) $quoteRes->json('quote.subtotal_inr'));
     }
 }

@@ -108,6 +108,8 @@ class OrderService
             }
 
             $subtotal = 0.0;
+            $inrSubtotal = 0.0;
+            $allItemsHaveInr = !empty($mergedItems);
             $orderItemsData = [];
 
             foreach ($mergedItems as $item) {
@@ -132,6 +134,14 @@ class OrderService
                 }
 
                 $unitPrice = $variation ? (float) $variation->price : (float) $product->price;
+                $unitInr = $variation
+                    ? ($variation->price_inr !== null ? (float) $variation->price_inr : null)
+                    : ($product->price_inr !== null ? (float) $product->price_inr : null);
+                if ($unitInr === null) {
+                    $allItemsHaveInr = false;
+                } else {
+                    $inrSubtotal = round($inrSubtotal + ($unitInr * $item['qty']), 2);
+                }
                 $sku = $variation ? ($variation->sku ?? $product->sku) : $product->sku;
                 $scale = $variation ? $variation->scale : null;
                 $version = $variation ? $variation->version : null;
@@ -200,7 +210,12 @@ class OrderService
             $codCharge = $charges['cod_charge'];
             $taxAmount = 0.0;
             $total = round(max(0, ($subtotal - $discountAmount) + $shippingCharge + $codCharge + $taxAmount), 2);
-            $fx = $this->currencyRateService->convertUsdAmount($total, $data['display_currency'] ?? null);
+            $fx = $this->convertOrderTotalWithFixedInr(
+                $total,
+                $subtotal,
+                $allItemsHaveInr ? $inrSubtotal : null,
+                $data['display_currency'] ?? null
+            );
 
             $order = Order::create([
                 'user_id' => $user?->id,
@@ -300,6 +315,8 @@ class OrderService
         }
 
         $subtotal = 0.0;
+        $inrSubtotal = 0.0;
+        $allItemsHaveInr = !empty($mergedItems);
         $quotedItems = [];
 
         foreach ($mergedItems as $item) {
@@ -316,6 +333,14 @@ class OrderService
 
             $variation = $this->resolveLockedVariation($product, $item['variation_id'], false);
             $unitPrice = $variation ? (float) $variation->price : (float) $product->price;
+            $unitInr = $variation
+                ? ($variation->price_inr !== null ? (float) $variation->price_inr : null)
+                : ($product->price_inr !== null ? (float) $product->price_inr : null);
+            if ($unitInr === null) {
+                $allItemsHaveInr = false;
+            } else {
+                $inrSubtotal = round($inrSubtotal + ($unitInr * $item['qty']), 2);
+            }
             $availableStock = $variation ? (int) $variation->stock_qty : (int) $product->stock_qty;
 
             if ($availableStock < $item['qty']) {
@@ -331,13 +356,16 @@ class OrderService
                 'product_id' => $product->id,
                 'variation_id' => $variation?->id,
                 'name' => $product->name,
+                'has_scales' => (bool) ($product->has_scales ?? true),
                 'scale' => $variation ? $variation->scale : null,
                 'version' => $variation ? $variation->version : null,
                 'estimated_weeks_min' => (int) ($product->estimated_weeks_min ?? 4),
                 'estimated_weeks_max' => (int) ($product->estimated_weeks_max ?? 8),
                 'price' => $unitPrice,
+                'price_inr' => $unitInr,
                 'qty' => $item['qty'],
                 'subtotal' => $lineSubtotal,
+                'subtotal_inr' => $unitInr !== null ? round($unitInr * $item['qty'], 2) : null,
                 'stock_qty' => $availableStock,
             ];
         }
@@ -365,15 +393,18 @@ class OrderService
             $couponMessage = $couponRes['message'];
         }
 
+        $fixedInrSubtotal = $allItemsHaveInr ? $inrSubtotal : null;
+
         $countryProvided = trim((string) ($data['shipping_country'] ?? $data['shipping_country_code'] ?? '')) !== '';
         if (!$countryProvided) {
             $total = round(max(0, $subtotal - $discountAmount), 2);
-            $fx = $this->currencyRateService->convertUsdAmount($total, $data['display_currency'] ?? null);
-            $gw = $this->resolveGatewayPreview($total);
+            $fx = $this->convertOrderTotalWithFixedInr($total, $subtotal, $fixedInrSubtotal, $data['display_currency'] ?? null);
+            $gw = $this->resolveGatewayPreview($total, $subtotal, $fixedInrSubtotal);
 
             return [
                 'items' => $quotedItems,
                 'subtotal' => $subtotal,
+                'subtotal_inr' => $fixedInrSubtotal,
                 'discount_amount' => $discountAmount,
                 'coupon_code' => $couponCode,
                 'coupon_message' => $couponMessage,
@@ -417,8 +448,8 @@ class OrderService
 
         $charges = $this->calculateCharges($subtotal, $effectiveShippingMethod, $effectivePaymentMethod, $shippingPolicy);
         $total = round(max(0, ($subtotal - $discountAmount) + $charges['shipping_charge'] + $charges['cod_charge']), 2);
-        $fx = $this->currencyRateService->convertUsdAmount($total, $data['display_currency'] ?? null);
-        $gw = $this->resolveGatewayPreview($total);
+        $fx = $this->convertOrderTotalWithFixedInr($total, $subtotal, $fixedInrSubtotal, $data['display_currency'] ?? null);
+        $gw = $this->resolveGatewayPreview($total, $subtotal, $fixedInrSubtotal);
 
         $options = [
             [
@@ -440,6 +471,7 @@ class OrderService
         return [
             'items' => $quotedItems,
             'subtotal' => $subtotal,
+            'subtotal_inr' => $fixedInrSubtotal,
             'discount_amount' => $discountAmount,
             'coupon_code' => $couponCode,
             'coupon_message' => $couponMessage,
@@ -944,10 +976,18 @@ class OrderService
 
     protected function resolveLockedVariation(Product $product, ?int $variationId, bool $lock = true): ?ProductVariation
     {
-        $hasVariations = $product->variations()->exists();
+        $variationCount = $product->variations()->count();
 
-        if ($hasVariations) {
+        if ($variationCount > 0) {
             if ($variationId === null) {
+                if ($variationCount === 1 && !($product->has_scales ?? true)) {
+                    $singleQuery = $product->variations();
+                    if ($lock) {
+                        $singleQuery->lockForUpdate();
+                    }
+                    return $singleQuery->first();
+                }
+
                 throw ValidationException::withMessages([
                     'items' => ["Please select a scale variation for {$product->name}."],
                 ]);
@@ -1279,9 +1319,30 @@ class OrderService
     }
 
     /**
+     * Anchor INR conversion to fixed product price_inr totals when every line item carries price_inr,
+     * eliminating USD round-trip paise drift (e.g. 24000 becoming 24000.03).
+     *
+     * @return array{display_currency: string, fx_rate: float, display_total: float}
+     */
+    protected function convertOrderTotalWithFixedInr(
+        float $usdTotal,
+        float $usdSubtotal,
+        ?float $fixedInrSubtotal,
+        ?string $requestedCurrency
+    ): array {
+        $converted = $this->currencyRateService->convertUsdAmount($usdTotal, $requestedCurrency);
+        if ($converted['display_currency'] === 'INR' && $fixedInrSubtotal !== null && (float) $converted['fx_rate'] > 0) {
+            $nonItemDeltaUsd = $usdTotal - $usdSubtotal;
+            $converted['display_total'] = round(max(0.0, $fixedInrSubtotal + ($nonItemDeltaUsd * (float) $converted['fx_rate'])), 2);
+        }
+
+        return $converted;
+    }
+
+    /**
      * @return array{currency: string, fx_rate: float|null, amount: float|null}
      */
-    protected function resolveGatewayPreview(float $usdTotal): array
+    protected function resolveGatewayPreview(float $usdTotal, float $usdSubtotal = 0.0, ?float $fixedInrSubtotal = null): array
     {
         $gwCurrency = strtoupper(trim($this->paymentService->getCurrency() ?: 'INR'));
         if ($gwCurrency === 'USD') {
@@ -1302,10 +1363,17 @@ class OrderService
         }
 
         $decimals = $this->currencyRateService->currencyDecimals($gwCurrency);
+        if ($gwCurrency === 'INR' && $fixedInrSubtotal !== null) {
+            $nonItemDeltaUsd = $usdTotal - $usdSubtotal;
+            $amount = round(max(0.0, $fixedInrSubtotal + ($nonItemDeltaUsd * $rate)), $decimals);
+        } else {
+            $amount = round($usdTotal * $rate, $decimals);
+        }
+
         return [
             'currency' => $gwCurrency,
             'fx_rate' => $rate,
-            'amount' => round($usdTotal * $rate, $decimals),
+            'amount' => $amount,
         ];
     }
 }

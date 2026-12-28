@@ -61,6 +61,8 @@ class ProductResource extends JsonResource
             'weight_kg' => $this->weight_kg !== null ? (float) $this->weight_kg : null,
             'height_cm' => $this->height_cm !== null ? (float) $this->height_cm : null,
             'material' => $this->material,
+            'has_scales' => (bool) ($this->has_scales ?? true),
+            'custom_fields' => is_array($this->custom_fields) ? array_values($this->custom_fields) : [],
             'stock_qty' => (int) $this->stock_qty,
             'estimated_weeks_min' => (int) ($this->estimated_weeks_min ?? 4),
             'estimated_weeks_max' => (int) ($this->estimated_weeks_max ?? 8),

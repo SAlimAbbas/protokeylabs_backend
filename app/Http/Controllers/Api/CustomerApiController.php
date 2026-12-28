@@ -1367,10 +1367,14 @@ class CustomerApiController extends Controller
 
     protected function resolveProductVariation(Product $product, ?int $variationId)
     {
-        $hasVariations = $product->variations()->exists();
+        $variationCount = $product->variations()->count();
 
-        if ($hasVariations) {
+        if ($variationCount > 0) {
             if ($variationId === null) {
+                if ($variationCount === 1 && !($product->has_scales ?? true)) {
+                    return $product->variations()->first();
+                }
+
                 throw ValidationException::withMessages([
                     'variation_id' => ["Please select a scale variation for {$product->name}."],
                 ]);
@@ -1484,18 +1488,27 @@ class CustomerApiController extends Controller
                 $primaryImg = app(\App\Services\CloudinaryService::class)->applyWatermarkToUrl($primaryImg);
             }
             $price = (float) $product->price;
+            $comparePrice = $product->compare_price ? (float) $product->compare_price : null;
+            $priceInr = $product->price_inr !== null ? (float) $product->price_inr : null;
+            $comparePriceInr = $product->compare_price_inr !== null ? (float) $product->compare_price_inr : null;
             $stockQty = (int) $product->stock_qty;
 
             $version = $item->version;
 
             if ($item->variation_id && $item->variation && $item->variation->product_id === $product->id) {
                 $price = (float) $item->variation->price;
+                $comparePrice = $item->variation->compare_price ? (float) $item->variation->compare_price : null;
+                $priceInr = $item->variation->price_inr !== null ? (float) $item->variation->price_inr : $priceInr;
+                $comparePriceInr = $item->variation->compare_price_inr !== null ? (float) $item->variation->compare_price_inr : null;
                 $stockQty = (int) $item->variation->stock_qty;
                 $version = $item->variation->version ?? $version;
             } elseif ($item->scale) {
                 $var = $product->variations->firstWhere('scale', $item->scale);
                 if ($var) {
                     $price = (float) $var->price;
+                    $comparePrice = $var->compare_price ? (float) $var->compare_price : null;
+                    $priceInr = $var->price_inr !== null ? (float) $var->price_inr : $priceInr;
+                    $comparePriceInr = $var->compare_price_inr !== null ? (float) $var->compare_price_inr : null;
                     $stockQty = (int) $var->stock_qty;
                     $version = $var->version ?? $version;
                 }
@@ -1505,11 +1518,14 @@ class CustomerApiController extends Controller
                 'id' => $item->id,
                 'product_id' => $product->id,
                 'variation_id' => $item->variation_id,
+                'has_scales' => (bool) ($product->has_scales ?? true),
                 'name' => $product->name,
                 'slug' => $product->slug,
                 'image' => $primaryImg,
                 'price' => $price,
-                'compare_price' => $product->compare_price ? (float) $product->compare_price : null,
+                'compare_price' => $comparePrice,
+                'price_inr' => $priceInr,
+                'compare_price_inr' => $comparePriceInr,
                 'qty' => (int) $item->qty,
                 'stock_qty' => $stockQty,
                 'series' => $product->series?->name ?? 'ProtoKeyLabs',
