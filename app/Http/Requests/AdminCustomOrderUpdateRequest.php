@@ -15,6 +15,7 @@ class AdminCustomOrderUpdateRequest extends FormRequest
     {
         return [
             'status' => ['required', 'in:new,reviewing,quoted,in_production,completed,cancelled'],
+            'quoted_price_inr' => ['nullable', 'numeric', 'min:0', 'max:99999999'],
             'quoted_price' => ['nullable', 'numeric', 'min:0', 'max:999999'],
             'admin_notes' => ['nullable', 'string', 'max:2000'],
         ];

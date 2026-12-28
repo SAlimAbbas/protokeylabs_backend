@@ -1453,6 +1453,7 @@ class AdminApiController extends Controller
         return response()->json([
             'success' => true,
             'customOrders' => $customOrders->items(),
+            'inr_rate' => $this->resolveAdminInrRate(),
             'pagination' => [
                 'current_page' => $customOrders->currentPage(),
                 'last_page' => $customOrders->lastPage(),
@@ -1466,7 +1467,40 @@ class AdminApiController extends Controller
     {
         $validated = $request->validated();
         $cor = CustomOrderRequest::findOrFail($id);
-        $cor->update($validated);
+        $inrRate = $this->resolveAdminInrRate();
+
+        $payload = [
+            'status' => $validated['status'],
+            'admin_notes' => $validated['admin_notes'] ?? null,
+        ];
+
+        if (array_key_exists('quoted_price_inr', $validated)) {
+            $rawInr = $validated['quoted_price_inr'];
+            if ($rawInr !== null && $rawInr !== '') {
+                $quotedInr = round((float) $rawInr, 2);
+                $payload['quoted_price_inr'] = $quotedInr;
+                $payload['quoted_price'] = round($quotedInr / $inrRate, 2);
+                $payload['quoted_at'] = $cor->quoted_at ?? now();
+            } else {
+                $payload['quoted_price_inr'] = null;
+                $payload['quoted_price'] = null;
+                $payload['quoted_at'] = null;
+            }
+        } elseif (array_key_exists('quoted_price', $validated)) {
+            $rawUsd = $validated['quoted_price'];
+            if ($rawUsd !== null && $rawUsd !== '') {
+                $quotedUsd = round((float) $rawUsd, 2);
+                $payload['quoted_price'] = $quotedUsd;
+                $payload['quoted_price_inr'] = round($quotedUsd * $inrRate, 2);
+                $payload['quoted_at'] = $cor->quoted_at ?? now();
+            } else {
+                $payload['quoted_price_inr'] = null;
+                $payload['quoted_price'] = null;
+                $payload['quoted_at'] = null;
+            }
+        }
+
+        $cor->update($payload);
 
         if ($cor->user_id) {
             $this->notificationService->notifyUser(
@@ -1489,7 +1523,12 @@ class AdminApiController extends Controller
             }
         }
 
-        return response()->json(['success' => true, 'customOrder' => $cor, 'message' => 'Commission updated.']);
+        return response()->json([
+            'success' => true,
+            'customOrder' => $cor,
+            'inr_rate' => $inrRate,
+            'message' => 'Commission updated.',
+        ]);
     }
 
     public function getCustomOrderAttachment(int $id, int $index)

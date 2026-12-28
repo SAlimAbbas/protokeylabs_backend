@@ -240,18 +240,25 @@ class AdminReviewsCustomOrderAndTrustedDeviceTest extends TestCase
         ]);
         Sanctum::actingAs($admin, ['admin'], 'sanctum');
 
-        $this->putJson("/api/admin/custom-orders/{$cor->id}", [
+        $updateRes = $this->putJson("/api/admin/custom-orders/{$cor->id}", [
             'status' => 'quoted',
-            'quoted_price' => 450.00,
+            'quoted_price_inr' => 5500.00,
             'admin_notes' => '1:1 life-size sculpt quote includes reinforced crate.',
-        ])->assertOk();
+        ])->assertOk()
+            ->assertJsonPath('customOrder.quoted_price_inr', '5500.00');
+
+        $cor->refresh();
+        $this->assertNotNull($cor->quoted_price);
+        $this->assertGreaterThan(0, (float) $cor->quoted_price);
+        $this->assertEqualsWithDelta(5500.00, (float) $cor->quoted_price_inr, 0.01);
 
         Mail::assertQueued(CustomOrderUpdatedMail::class, function (CustomOrderUpdatedMail $mail) {
             if (!$mail->hasTo('client-custom@example.com') || $mail->isSubmissionAck) {
                 return false;
             }
             $html = $mail->render();
-            return str_contains($html, '$450.00 USD')
+            return str_contains($html, '₹5,500.00 INR')
+                && str_contains($html, 'approx. $')
                 && str_contains($html, 'Quoted')
                 && str_contains($html, 'reinforced crate');
         });

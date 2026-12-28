@@ -31,7 +31,12 @@
             @endif
             <strong>Scale / Size:</strong> {{ $sizeLabel }}<br>
             <strong>Status:</strong> <span style="color: #E8A03A; font-weight: bold;">{{ $statusLabel }}</span>
-            @if ($customOrder->quoted_price !== null)
+            @if ($customOrder->quoted_price_inr !== null)
+                <br><strong>Quoted Price:</strong> <span style="color: #4CAF7D; font-weight: bold;">₹{{ number_format((float) $customOrder->quoted_price_inr, 2) }} INR</span>
+                @if ($customOrder->quoted_price !== null)
+                    <span style="color: #A09FA8; font-size: 12px;"> (approx. ${{ number_format((float) $customOrder->quoted_price, 2) }} USD)</span>
+                @endif
+            @elseif ($customOrder->quoted_price !== null)
                 <br><strong>Quoted Price:</strong> <span style="color: #4CAF7D; font-weight: bold;">${{ number_format((float) $customOrder->quoted_price, 2) }} USD</span>
             @endif
         </div>

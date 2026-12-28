@@ -25,6 +25,7 @@ class CustomOrderRequest extends Model
         'status',
         'admin_notes',
         'quoted_price',
+        'quoted_price_inr',
         'quoted_at',
     ];
 
@@ -33,6 +34,7 @@ class CustomOrderRequest extends Model
         return [
             'reference_images' => 'array',
             'quoted_price' => 'decimal:2',
+            'quoted_price_inr' => 'decimal:2',
             'quoted_at' => 'datetime',
         ];
     }
