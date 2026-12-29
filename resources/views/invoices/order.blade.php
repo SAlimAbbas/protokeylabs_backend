@@ -25,7 +25,7 @@
     <div class="header">
         <div class="invoice-title">INVOICE<br><span style="font-size: 12px; font-weight: normal; color: #888;">{{ $order->order_number }}</span></div>
         <div class="logo">PROTO<span>KEY</span>LABS</div>
-        <div style="font-size: 10px; color: #777;">Kanpur, Uttar Pradesh, India · orders@protokeylab.com</div>
+        <div style="font-size: 10px; color: #777;">Kanpur, Uttar Pradesh, India · order@protokeylabs.com</div>
         <div class="clear"></div>
     </div>
 
@@ -156,7 +156,7 @@
 
     <div class="footer">
         Thank you for collecting with ProtoKeyLabs! Figures are protected by our 100% transit guarantee.<br>
-        For inquiries or repairs, contact us at orders@protokeylab.com.
+        For inquiries or repairs, contact us at protokeylabs@gmail.com.
     </div>
 </body>
 </html>

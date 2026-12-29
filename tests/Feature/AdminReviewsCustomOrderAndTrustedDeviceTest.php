@@ -3,12 +3,14 @@
 namespace Tests\Feature;
 
 use App\Mail\CustomOrderUpdatedMail;
+use App\Mail\OrderConfirmationMail;
 use App\Mail\OrderStatusUpdatedMail;
 use App\Models\AdminUser;
 use App\Models\CustomOrderRequest;
 use App\Models\Order;
 use App\Models\Product;
 use App\Models\Review;
+use App\Models\User;
 use App\Services\CaptchaService;
 use App\Services\CloudinaryService;
 use App\Services\TotpService;
@@ -310,5 +312,73 @@ class AdminReviewsCustomOrderAndTrustedDeviceTest extends TestCase
                 && str_contains($html, 'DTDC99887766')
                 && str_contains($html, 'https://track.dtdc.example/DTDC99887766');
         });
+    }
+
+    public function test_wishlist_endpoint_succeeds_and_order_emails_use_order_sender_and_gmail_reply_to(): void
+    {
+        $user = User::factory()->create(['is_active' => true, 'email_verified_at' => now()]);
+        $product = Product::create([
+            'name' => 'Wishlist Test Figure',
+            'price' => 120.00,
+            'price_inr' => 10000.00,
+            'short_description' => '1/6 statue.',
+            'description' => '<p>Test item.</p>',
+            'stock_qty' => 3,
+            'is_active' => true,
+        ]);
+
+        Sanctum::actingAs($user, ['*'], 'sanctum');
+
+        $this->postJson('/api/account/wishlist/toggle', ['product_id' => $product->id])
+            ->assertOk()
+            ->assertJsonPath('added', true);
+
+        $this->getJson('/api/account/wishlist')
+            ->assertOk()
+            ->assertJsonPath('ids.0', $product->id)
+            ->assertJsonPath('products.0.id', $product->id);
+
+        $this->assertIsArray(config('mail.mailers.orders_smtp'));
+
+        $order = Order::create([
+            'order_number' => 'PKL-MAIL-2026',
+            'guest_email' => 'collector@example.com',
+            'payment_method' => 'cod',
+            'payment_status' => 'pending',
+            'status' => 'confirmed',
+            'subtotal' => 100.00,
+            'shipping_charge' => 0.00,
+            'cod_charge' => 0.00,
+            'discount_amount' => 0.00,
+            'total' => 100.00,
+            'shipping_name' => 'Collector',
+            'shipping_phone' => '9876543210',
+            'shipping_address_line1' => '12 Studio Lane',
+            'shipping_city' => 'Kanpur',
+            'shipping_state' => 'UP',
+            'shipping_pincode' => '208001',
+            'shipping_country' => 'IN',
+            'shipping_method' => 'standard',
+        ]);
+
+        $confEnv = (new OrderConfirmationMail($order))->envelope();
+        $this->assertSame('order@protokeylabs.com', $confEnv->from?->address);
+        $this->assertSame('protokeylabs@gmail.com', $confEnv->replyTo[0]->address ?? null);
+
+        $statusEnv = (new OrderStatusUpdatedMail($order))->envelope();
+        $this->assertSame('order@protokeylabs.com', $statusEnv->from?->address);
+        $this->assertSame('protokeylabs@gmail.com', $statusEnv->replyTo[0]->address ?? null);
+
+        $cor = CustomOrderRequest::create([
+            'name' => 'Collector',
+            'email' => 'collector@example.com',
+            'phone' => '9876543210',
+            'character_name' => 'Jett',
+            'series_reference' => 'Valorant',
+            'size_preference' => '1/6',
+            'status' => 'new',
+        ]);
+        $customEnv = (new CustomOrderUpdatedMail($cor, false))->envelope();
+        $this->assertSame('protokeylabs@gmail.com', $customEnv->replyTo[0]->address ?? null);
     }
 }

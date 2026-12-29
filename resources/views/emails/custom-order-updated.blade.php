@@ -49,7 +49,7 @@
         @endif
 
         <p style="margin: 0; color: #A09FA8; font-size: 12px; line-height: 1.5;">
-            If you have questions or additional reference photos, reply to our studio team or visit <a href="{{ rtrim((string) config('app.url'), '/') }}/contact" style="color: #E8A03A;">ProtoKeyLabs Contact</a>.
+            If you have questions or additional reference photos, reply directly to <a href="mailto:{{ config('mail.support_reply_to', 'protokeylabs@gmail.com') }}" style="color: #E8A03A;">{{ config('mail.support_reply_to', 'protokeylabs@gmail.com') }}</a> or visit <a href="{{ rtrim((string) config('app.url'), '/') }}/contact" style="color: #E8A03A;">ProtoKeyLabs Contact</a>.
         </p>
     </div>
 </body>

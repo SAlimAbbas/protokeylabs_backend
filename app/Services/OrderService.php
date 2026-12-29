@@ -1174,7 +1174,7 @@ class OrderService
             try {
                 $freshOrder = Order::with(['items'])->find($orderId);
                 if ($freshOrder) {
-                    Mail::to($email)->queue(new OrderConfirmationMail($freshOrder));
+                    $this->queueOrderMail($email, new OrderConfirmationMail($freshOrder));
                 }
             } catch (\Throwable $e) {
                 Log::warning('Order confirmation mail dispatch failed: ' . $e->getMessage(), [
@@ -1204,7 +1204,8 @@ class OrderService
             try {
                 $freshOrder = Order::with(['items'])->find($orderId);
                 if ($freshOrder) {
-                    Mail::to($email)->queue(
+                    $this->queueOrderMail(
+                        $email,
                         new OrderStatusUpdatedMail($freshOrder, $headline, $statusNote, $previousStatus, $trackingUpdated)
                     );
                 }
@@ -1214,6 +1215,20 @@ class OrderService
                 ]);
             }
         });
+    }
+
+    protected function queueOrderMail(string $email, \Illuminate\Mail\Mailable $mailable): void
+    {
+        $hasOrdersSmtp = filled(config('mail.mailers.orders_smtp.username'))
+            && filled(config('mail.mailers.orders_smtp.password'))
+            && !in_array(config('mail.default'), ['array', 'log'], true);
+
+        if ($hasOrdersSmtp) {
+            Mail::mailer('orders_smtp')->to($email)->queue($mailable);
+            return;
+        }
+
+        Mail::to($email)->queue($mailable);
     }
 
     public function expireUnpaidOrders(): int

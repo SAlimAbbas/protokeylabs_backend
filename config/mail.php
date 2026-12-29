@@ -49,6 +49,18 @@ return [
             'local_domain' => env('MAIL_EHLO_DOMAIN', parse_url((string) env('APP_URL', 'http://localhost'), PHP_URL_HOST)),
         ],
 
+        'orders_smtp' => [
+            'transport' => 'smtp',
+            'scheme' => env('ORDER_MAIL_SCHEME', env('MAIL_SCHEME')),
+            'url' => env('ORDER_MAIL_URL'),
+            'host' => env('ORDER_MAIL_HOST', env('MAIL_HOST', '127.0.0.1')),
+            'port' => env('ORDER_MAIL_PORT', env('MAIL_PORT', 2525)),
+            'username' => env('ORDER_MAIL_USERNAME'),
+            'password' => env('ORDER_MAIL_PASSWORD'),
+            'timeout' => null,
+            'local_domain' => env('MAIL_EHLO_DOMAIN', parse_url((string) env('APP_URL', 'http://localhost'), PHP_URL_HOST)),
+        ],
+
         'ses' => [
             'transport' => 'ses',
         ],
@@ -114,5 +126,12 @@ return [
         'address' => env('MAIL_FROM_ADDRESS', 'hello@example.com'),
         'name' => env('MAIL_FROM_NAME', env('APP_NAME', 'Laravel')),
     ],
+
+    'orders_from' => [
+        'address' => env('ORDER_MAIL_FROM_ADDRESS', 'order@protokeylabs.com'),
+        'name' => env('ORDER_MAIL_FROM_NAME', 'ProtoKeyLabs Orders'),
+    ],
+
+    'support_reply_to' => env('SUPPORT_REPLY_TO_ADDRESS', 'protokeylabs@gmail.com'),
 
 ];

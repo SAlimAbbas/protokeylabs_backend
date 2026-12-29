@@ -12,7 +12,7 @@ class SettingsSeeder extends Seeder
         $settings = [
             ['key' => 'store_name', 'value' => 'ProtoKeyLabs', 'group' => 'general'],
             ['key' => 'store_tagline', 'value' => 'Handcrafted 3D Printed & Hand-Painted Anime Collectible Figures', 'group' => 'general'],
-            ['key' => 'support_email', 'value' => 'orders@protokeylab.com', 'group' => 'general'],
+            ['key' => 'support_email', 'value' => 'protokeylabs@gmail.com', 'group' => 'general'],
             ['key' => 'studio_origin', 'value' => 'Kanpur, Uttar Pradesh, India', 'group' => 'general'],
             ['key' => 'free_shipping_threshold', 'value' => '75.00', 'group' => 'shipping'],
             ['key' => 'shipping_fee_standard', 'value' => '9.99', 'group' => 'shipping'],

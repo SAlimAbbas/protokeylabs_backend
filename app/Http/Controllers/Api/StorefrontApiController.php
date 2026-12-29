@@ -607,14 +607,17 @@ class StorefrontApiController extends Controller
 
         $recipient = trim((string) $this->settingService->get(
             'support_email',
-            (string) config('mail.from.address', 'orders@protokeylab.com')
+            (string) config('mail.support_reply_to', 'protokeylabs@gmail.com')
         ));
 
         if ($recipient !== '') {
             try {
                 Mail::to($recipient)->queue(new ContactMessageMail($contactMessage));
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
                 // Contact inquiry is persisted in contact_messages even if mail transport fails
+                \Illuminate\Support\Facades\Log::warning('Contact inquiry mail dispatch failed: ' . $e->getMessage(), [
+                    'contact_message_id' => $contactMessage->id,
+                ]);
             }
         }
 

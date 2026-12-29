@@ -1739,7 +1739,7 @@ class AdminApiController extends Controller
         $settings = [
             'store_name' => $this->settingService->get('store_name', 'ProtoKeyLabs'),
             'store_tagline' => $this->settingService->get('store_tagline', 'Handcrafted 3D Printed & Hand-Painted Anime Collectibles'),
-            'support_email' => $this->settingService->get('support_email', 'orders@protokeylab.com'),
+            'support_email' => $this->settingService->get('support_email', 'protokeylabs@gmail.com'),
             'studio_origin' => $this->settingService->get('studio_origin', 'Kanpur, Uttar Pradesh, India'),
             'free_shipping_threshold' => (float) $this->settingService->get('free_shipping_threshold', 75.0),
             'shipping_fee_standard' => (float) $this->settingService->get('shipping_fee_standard', 9.99),

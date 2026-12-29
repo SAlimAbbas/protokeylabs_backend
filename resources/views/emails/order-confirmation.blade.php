@@ -88,8 +88,11 @@
             @endif
         </p>
 
-        <p style="margin: 0; color: #A09FA8; font-size: 12px;">
+        <p style="margin: 0 0 10px; color: #A09FA8; font-size: 12px;">
             Shipping to: {{ $order->shipping_address_line1 }}, {{ $order->shipping_city }}, {{ $order->shipping_state }} {{ $order->shipping_pincode }}, {{ $order->shipping_country }}
+        </p>
+        <p style="margin: 0; color: #A09FA8; font-size: 12px;">
+            Questions about your order? Reply directly or email <a href="mailto:{{ config('mail.support_reply_to', 'protokeylabs@gmail.com') }}" style="color: #E8A03A;">{{ config('mail.support_reply_to', 'protokeylabs@gmail.com') }}</a>.
         </p>
     </div>
 </body>

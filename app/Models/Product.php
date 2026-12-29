@@ -157,6 +157,11 @@ class Product extends Model
         return $this->hasMany(OrderItem::class);
     }
 
+    public function wishlist(): HasMany
+    {
+        return $this->hasMany(Wishlist::class);
+    }
+
     // Scopes
     public function scopeActive(Builder $query): Builder
     {
