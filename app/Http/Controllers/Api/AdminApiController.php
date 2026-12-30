@@ -30,6 +30,7 @@ use App\Services\GoogleAuthService;
 use App\Services\NotificationService;
 use App\Services\OrderService;
 use App\Services\RazorpayPaymentService;
+use App\Services\SeoSettingsService;
 use App\Services\SettingService;
 use App\Services\TotpService;
 use App\Support\CatalogCache;
@@ -62,7 +63,8 @@ class AdminApiController extends Controller
         protected TotpService $totpService,
         protected AuditService $auditService,
         protected NotificationService $notificationService,
-        protected CurrencyRateService $currencyRateService
+        protected CurrencyRateService $currencyRateService,
+        protected SeoSettingsService $seoSettingsService
     ) {}
 
     public function login(Request $request): JsonResponse
@@ -684,6 +686,47 @@ class AdminApiController extends Controller
             return response()->json([
                 ...$result,
                 'watermark_enabled' => true,
+            ]);
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+        } catch (\RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 503);
+        }
+    }
+
+    public function uploadSeoAsset(Request $request): JsonResponse
+    {
+        $request->validate([
+            'kind' => ['required', Rule::in(['og_image', 'favicon'])],
+            'file' => ['required', 'file', 'mimes:png,webp,jpg,jpeg', 'max:4096'],
+        ]);
+
+        $kind = (string) $request->input('kind');
+        $settingKey = $kind === 'favicon' ? 'seo_favicon_url' : 'seo_og_image';
+
+        try {
+            $result = $this->cloudinaryService->uploadSeoAsset($request->file('file'));
+            $url = (string) ($result['url'] ?? '');
+
+            $this->settingService->set($settingKey, $url, 'seo', false);
+            CatalogCache::bump();
+            $this->seoSettingsService->syncIndexHtml();
+
+            /** @var AdminUser $admin */
+            $admin = $request->attributes->get('admin_user');
+            $this->auditService->log(
+                action: 'media.seo_asset_uploaded',
+                actorType: 'admin',
+                actorId: $admin->id,
+                actorEmail: $admin->email,
+                metadata: ['kind' => $kind, 'setting_key' => $settingKey],
+                request: $request
+            );
+
+            return response()->json([
+                ...$result,
+                'kind' => $kind,
+                'setting_key' => $settingKey,
             ]);
         } catch (\InvalidArgumentException $e) {
             return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
@@ -1766,6 +1809,7 @@ class AdminApiController extends Controller
             'home_short_video_cta_label' => $this->settingService->get('home_short_video_cta_label', ''),
             'home_short_video_cta_href' => $this->settingService->get('home_short_video_cta_href', '/shop'),
             'home_short_video_delay_ms' => (int) $this->settingService->get('home_short_video_delay_ms', 5500),
+            ...$this->seoSettingsService->getAdminSettings(),
             'integrations' => [
                 'razorpay_configured' => $this->razorpayService->isConfigured(),
                 'razorpay_online_enabled' => $this->razorpayService->isOnlineEnabled(),
@@ -1791,9 +1835,13 @@ class AdminApiController extends Controller
             if (is_bool($val)) {
                 $val = $val ? '1' : '0';
             }
-            $this->settingService->set($key, is_string($val) ? trim($val) : $val, 'general', false);
+            $group = str_starts_with($key, 'seo_') ? 'seo' : 'general';
+            $this->settingService->set($key, is_string($val) ? trim($val) : $val, $group, false);
         }
         CatalogCache::bump();
+        if (array_intersect(array_keys($validated), SeoSettingsService::SETTING_KEYS) !== []) {
+            $this->seoSettingsService->syncIndexHtml();
+        }
 
         $this->auditService->log(
             action: 'settings.updated',

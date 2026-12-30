@@ -52,6 +52,19 @@ class AdminSettingsRequest extends FormRequest
             'home_short_video_cta_label' => ['sometimes', 'nullable', 'string', 'max:40'],
             'home_short_video_cta_href' => ['sometimes', 'nullable', 'string', 'max:255', $safeUrlRule],
             'home_short_video_delay_ms' => ['sometimes', 'integer', 'min:3000', 'max:15000'],
+            'seo_title' => ['sometimes', 'nullable', 'string', 'max:120'],
+            'seo_description' => ['sometimes', 'nullable', 'string', 'max:320'],
+            'seo_keywords' => ['sometimes', 'nullable', 'string', 'max:500'],
+            'seo_canonical_url' => ['sometimes', 'nullable', 'url', 'max:255', 'starts_with:https://'],
+            'seo_og_title' => ['sometimes', 'nullable', 'string', 'max:120'],
+            'seo_og_description' => ['sometimes', 'nullable', 'string', 'max:320'],
+            'seo_og_image' => ['sometimes', 'nullable', 'string', 'max:500', $safeUrlRule],
+            'seo_og_image_alt' => ['sometimes', 'nullable', 'string', 'max:160'],
+            'seo_twitter_card' => ['sometimes', 'string', Rule::in(['summary_large_image', 'summary'])],
+            'seo_twitter_handle' => ['sometimes', 'nullable', 'string', 'max:32', 'regex:/^@?[A-Za-z0-9_]{0,15}$/'],
+            'seo_favicon_url' => ['sometimes', 'nullable', 'string', 'max:500', $safeUrlRule],
+            'seo_google_site_verification' => ['sometimes', 'nullable', 'string', 'max:120', 'regex:/^[A-Za-z0-9_\-]*$/'],
+            'seo_robots_index' => ['sometimes', 'boolean'],
         ];
     }
 }

@@ -37,6 +37,19 @@ class SettingService
         'home_short_video_cta_label',
         'home_short_video_cta_href',
         'home_short_video_delay_ms',
+        'seo_title',
+        'seo_description',
+        'seo_keywords',
+        'seo_canonical_url',
+        'seo_og_title',
+        'seo_og_description',
+        'seo_og_image',
+        'seo_og_image_alt',
+        'seo_twitter_card',
+        'seo_twitter_handle',
+        'seo_favicon_url',
+        'seo_google_site_verification',
+        'seo_robots_index',
     ];
 
     public const SECRET_KEYS = [

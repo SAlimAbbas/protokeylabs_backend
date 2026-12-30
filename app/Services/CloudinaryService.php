@@ -18,6 +18,7 @@ class CloudinaryService
         'protokeylabs/workshop',
         'protokeylabs/videos',
         'protokeylabs/watermark',
+        'protokeylabs/seo',
     ];
 
     public const WATERMARK_POSITIONS = [
@@ -152,7 +153,7 @@ class CloudinaryService
             return $url;
         }
 
-        if (!str_contains($url, 'res.cloudinary.com') || str_contains($url, '/protokeylabs/watermark/')) {
+        if (!str_contains($url, 'res.cloudinary.com') || str_contains($url, '/protokeylabs/watermark/') || str_contains($url, '/protokeylabs/seo/')) {
             return $url;
         }
 
@@ -199,6 +200,17 @@ class CloudinaryService
         }
 
         return $this->uploadMedia($file, 'protokeylabs/watermark', [
+            'apply_watermark' => false,
+        ]);
+    }
+
+    public function uploadSeoAsset(UploadedFile $file): array
+    {
+        if ((int) $file->getSize() > self::MAX_LOGO_BYTES) {
+            throw new \InvalidArgumentException('SEO image exceeds the 4 MB limit.');
+        }
+
+        return $this->uploadMedia($file, 'protokeylabs/seo', [
             'apply_watermark' => false,
         ]);
     }
@@ -275,6 +287,7 @@ class CloudinaryService
                 : $secureUrl;
             $applyWatermark = ($options['apply_watermark'] ?? true)
                 && $folder !== 'protokeylabs/watermark'
+                && $folder !== 'protokeylabs/seo'
                 && $this->buildWatermarkUrlSegment() !== null;
 
             return [

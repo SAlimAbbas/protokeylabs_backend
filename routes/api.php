@@ -170,6 +170,7 @@ Route::middleware('cache.headers.mode:private')->prefix('admin')->group(function
         Route::get('/stats', [AdminApiController::class, 'stats']);
         Route::post('/media/upload', [AdminApiController::class, 'uploadMedia']);
         Route::post('/media/watermark-logo', [AdminApiController::class, 'uploadWatermarkLogo']);
+        Route::post('/media/seo-asset', [AdminApiController::class, 'uploadSeoAsset']);
         Route::post('/media/short-video', [AdminApiController::class, 'uploadShortVideo']);
         Route::post('/media/cloudinary-signature', [AdminApiController::class, 'cloudinarySignature']);
 

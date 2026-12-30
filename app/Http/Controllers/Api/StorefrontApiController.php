@@ -33,6 +33,7 @@ use App\Services\NotificationService;
 use App\Services\OrderService;
 use App\Services\ProductFilterService;
 use App\Services\RazorpayPaymentService;
+use App\Services\SeoSettingsService;
 use App\Services\SettingService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -55,7 +56,8 @@ class StorefrontApiController extends Controller
         protected CollectionResolverService $collectionResolver,
         protected CaptchaService $captchaService,
         protected NotificationService $notificationService,
-        protected ProductFilterService $productFilterService
+        protected ProductFilterService $productFilterService,
+        protected SeoSettingsService $seoSettingsService
     ) {}
 
     public function home(): JsonResponse
@@ -108,6 +110,7 @@ class StorefrontApiController extends Controller
                         'cta_href' => trim((string) $this->settingService->get('home_short_video_cta_href', '/shop')) ?: '/shop',
                         'delay_ms' => max(3000, min(15000, (int) $this->settingService->get('home_short_video_delay_ms', 5500))),
                     ],
+                    'seo' => $this->seoSettingsService->getPublicPayload(),
                 ],
             ];
         });
